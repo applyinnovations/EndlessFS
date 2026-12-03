@@ -512,7 +512,7 @@
               inherit version;
               src = goSource;
               subPackages = [ "cmd/endlessfs" ];
-              vendorHash = "sha256-rbtt30G5YMAV0PfLcOayu5hZfzPVjs4J3Bj/wKJkZH4=";
+              vendorHash = "sha256-dwHxb3rGQ7mKJngRqv7ZdBS7Nrm8qGi4EYtyuw/D9uk=";
               # Keep the fixed-output name stable while the actual imported
               # dependency closure, including test packages, remains unchanged.
               overrideModAttrs = _final: _previous: {

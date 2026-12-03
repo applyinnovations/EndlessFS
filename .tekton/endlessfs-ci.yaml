@@ -20,22 +20,10 @@ spec:
     serviceAccountName: tekton-build-sa
     podTemplate:
       automountServiceAccountToken: false
-      nodeSelector:
-        storage.xlab.now/fast-local: "true"
       securityContext:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
-    - pipelineTaskName: clone
-      stepSpecs:
-        - name: clone
-          computeResources:
-            requests:
-              cpu: 500m
-              memory: 512Mi
-            limits:
-              cpu: "2"
-              memory: 2Gi
     # Every check, including the plain and race Go test runs.
     - pipelineTaskName: checks
       podTemplate:
@@ -94,10 +82,12 @@ spec:
       value: "{{ repo_url }}"
     - name: revision
       value: "{{ revision }}"
-  # checks and security-freshness run in parallel after the clone, then e2e; each
-  # nix-v1 pod has its own Nix store filled from the shared cache. No
-  # nix-cache-export volume and no publish-cache: pull-request and merge-queue
-  # runs build code that is not on main yet.
+  # checks and security-freshness run in parallel, then e2e; each nix-v1 pod
+  # clones in clone mode into its own executable emptyDir (no PVC, basic-auth
+  # mounted only in nix-v1's central clone step) and has its own Nix store
+  # filled from the shared cache. No nix-cache-export volume and no
+  # publish-cache: pull-request and merge-queue runs build code that is not on
+  # main yet.
   pipelineSpec:
     params:
       - name: repo_url
@@ -105,35 +95,9 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: source
       - name: basic-auth
     tasks:
-      - name: clone
-        taskRef:
-          resolver: cluster
-          params:
-            - name: kind
-              value: task
-            - name: name
-              value: git-clone-v1
-            - name: namespace
-              value: tekton-pipelines
-        timeout: 10m
-        workspaces:
-          - name: output
-            workspace: source
-          - name: basic-auth
-            workspace: basic-auth
-        params:
-          - name: url
-            value: $(params.repo_url)
-          - name: revision
-            value: $(params.revision)
-          - name: depth
-            value: "1"
-
       - name: checks
-        runAfter: [clone]
         taskRef:
           resolver: cluster
           params:
@@ -143,11 +107,15 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 25m
+        timeout: 30m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
         params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
           - name: SCRIPT
             value: nix flake check --print-build-logs --max-jobs 6 --cores 2
 
@@ -165,16 +133,19 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 25m
+        timeout: 30m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
         params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
           - name: SCRIPT
             value: nix run .#test-e2e
 
       - name: security-freshness
-        runAfter: [clone]
         taskRef:
           resolver: cluster
           params:
@@ -184,22 +155,18 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 15m
+        timeout: 20m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
         params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
           - name: SCRIPT
             value: nix run .#security-freshness
   workspaces:
-    - name: source
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 10Gi
     - name: basic-auth
       secret:
         secretName: "{{ git_auth_secret }}"

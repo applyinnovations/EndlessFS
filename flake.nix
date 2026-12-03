@@ -237,28 +237,43 @@
           }
           yq -e '.apiVersion == "tekton.dev/v1" and .kind == "PipelineRun"' "$pipeline" >/dev/null
           yq -e '.metadata.annotations."pipelinesascode.tekton.dev/target-namespace" == "tekton-buildkit"' "$pipeline" >/dev/null
-          yq -e '.spec.taskRunTemplate.podTemplate.nodeSelector."storage.xlab.now/fast-local" == "true"' "$pipeline" >/dev/null
           yq -e '.spec.taskRunTemplate.podTemplate.automountServiceAccountToken == false' "$pipeline" >/dev/null
-          yq -e '.spec.workspaces[] | select(.name == "source") | .volumeClaimTemplate.spec.resources.requests.storage == "10Gi"' "$pipeline" >/dev/null
+          # Source checkouts live in nix-v1's pod-local emptyDir (clone mode);
+          # no pipeline binds a shared source PVC.
+          yq -e '[.spec.workspaces[] | select(.name == "source")] | length == 0' "$pipeline" >/dev/null
+          yq -e '[.spec.pipelineSpec.workspaces[] | select(.name == "source")] | length == 0' "$pipeline" >/dev/null
           # Only the standard xlab v1 Tasks: no shared store, mirror or layer
           # cache volumes, and no legacy Task that mixes credentials and source.
           unexpected_tasks="$(yq -r '((.spec.pipelineSpec.tasks // []) + (.spec.pipelineSpec.finally // []))[] | select(has("taskRef")) | .taskRef.params[] | select(.name == "name") | .value' "$pipeline" \
-            | rg -vx 'git-clone-v1|nix-v1|oci-publish-v1|nix-cache-publish-v1' || true)"
+            | rg -vx 'nix-v1|oci-publish-v1|nix-cache-publish-v1' || true)"
           if [ -n "$unexpected_tasks" ]; then
             echo "$pipeline must use only the standard v1 Tasks, not: $unexpected_tasks" >&2
             exit 1
           fi
-          # Per-run volumes use scratch-local (hostpath), never a Longhorn class.
-          yq -e '[.spec.workspaces[] | select(has("volumeClaimTemplate")) | .volumeClaimTemplate.spec.storageClassName] | all_c(. == "scratch-local")' "$pipeline" >/dev/null
+          # Per-run cross-pod transfer volumes use local-nvme (hostpath), never
+          # a Longhorn or legacy class.
+          yq -e '[.spec.workspaces[] | select(has("volumeClaimTemplate")) | .volumeClaimTemplate.spec.storageClassName] | all_c(. == "local-nvme")' "$pipeline" >/dev/null
+          if [ "$pipeline" = .tekton/endlessfs-ci.yaml ]; then
+            # PR and merge-queue CI bind no PVCs and leave nodeSelector unset so
+            # every nix-v1 pod schedules on whichever worker has room.
+            yq -e '[.spec.workspaces[] | select(has("volumeClaimTemplate"))] | length == 0' "$pipeline" >/dev/null
+            yq -e '(.spec.taskRunTemplate.podTemplate.nodeSelector // {}) | has("storage.xlab.now/fast-local") | not' "$pipeline" >/dev/null
+          else
+            yq -e '.spec.taskRunTemplate.podTemplate.nodeSelector."storage.xlab.now/fast-local" == "true"' "$pipeline" >/dev/null
+          fi
           if yq -e '.spec.workspaces[] | select(has("persistentVolumeClaim"))' "$pipeline" >/dev/null 2>&1; then
             echo "$pipeline must not bind a shared PersistentVolumeClaim" >&2
             exit 1
           fi
-          # Every sandboxed Nix Task runs in a pod user namespace and holds no
-          # credential workspace.
+          # Every sandboxed Nix Task runs in a pod user namespace, uses clone
+          # mode (URL + REVISION + basic-auth mounted only in the central clone
+          # step), and holds no publishing credential workspace.
           for task in $(yq -r '.spec.pipelineSpec.tasks[] | select(.taskRef.params[] | select(.name == "name" and .value == "nix-v1")) | .name' "$pipeline"); do
             yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .podTemplate.hostUsers == false" "$pipeline" >/dev/null
-            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [.workspaces[].name] - [\"source\", \"artifacts\", \"nix-cache-export\"] | length == 0" "$pipeline" >/dev/null
+            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [.workspaces[].name] - [\"basic-auth\", \"artifacts\", \"nix-cache-export\"] | length == 0" "$pipeline" >/dev/null
+            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .workspaces[] | select(.name == \"basic-auth\") | .workspace == \"basic-auth\"" "$pipeline" >/dev/null
+            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"URL\") | .value == \"\$(params.repo_url)\"" "$pipeline" >/dev/null
+            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"REVISION\") | .value == \"\$(params.revision)\"" "$pipeline" >/dev/null
           done
           # Only publish-cache, under the nix-cache-publisher account, writes
           # the shared Nix cache (main pushes and releases; endlessfs-ci never).
@@ -346,7 +361,7 @@
         }
         # Tekton, not the shell, expands these tag expressions.
         # shellcheck disable=SC2016
-        check_image_publish .tekton/endlessfs-container.yaml publish "$(printf '%s\n' 'sha-$(tasks.clone.results.COMMIT_SHA)' edge)" build
+        check_image_publish .tekton/endlessfs-container.yaml publish "$(printf '%s\n' 'sha-$(params.revision)' edge)" build
         # shellcheck disable=SC2016
         check_image_publish .tekton/endlessfs-release.yaml publish-image "$(printf '%s\n' '$(params.release_tag)' latest)" build verify
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "publish-image") | .retries >= 2' .tekton/endlessfs-release.yaml >/dev/null

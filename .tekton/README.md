@@ -12,21 +12,24 @@ GKE cluster that hosts `drive.endlessfs.com`.
 | `endlessfs-darwin-smoke.disabled.yaml` | none | Deprecated, inert record for the retired Darwin smoke job |
 
 All active runs run in xlab's `tekton-buildkit` namespace on the standard v1
-Tasks only: `git-clone-v1` (exact revision, no mirror), `nix-v1` (every Nix
-job), `oci-publish-v1` (the only registry credential) and
-`nix-cache-publish-v1` (the only Nix cache pusher). Each `nix-v1` pod has its
-own Nix store and scratch, builds every derivation with `sandbox = true` and no
-fallback, is privileged only inside a pod user namespace
+Tasks only: `nix-v1` (every Nix job, in clone mode), `oci-publish-v1` (the only
+registry credential) and `nix-cache-publish-v1` (the only Nix cache pusher).
+Each `nix-v1` pod clones the exact commit into its own pod-local executable
+`emptyDir` (with `basic-auth` mounted only in `nix-v1`'s central clone step,
+never in the step that runs repository code), has its own Nix store and
+scratch, builds every derivation with `sandbox = true` and no fallback, is
+privileged only inside a pod user namespace
 (`taskRunSpecs[].podTemplate.hostUsers: false`, enforced by admission) and
-holds no credentials. Stores come from xlab's shared Nix cache; push runs
-(merge queue, `main`, tags) export the paths it lacks to a per-run
-`nix-cache-export` volume, and `publish-cache` in `finally`, running as
-`nix-cache-publisher`, pushes them. Runs bind only per-run `scratch-local`
-(hostpath) volumes, never Longhorn: a one-replica Longhorn volume faults with
-`Input/output error` when sirius's disk stalls past the engine timeout. They
-select `storage.xlab.now/fast-local=true` (Sirius).
+holds no publishing credentials. Stores come from xlab's shared Nix cache; push
+runs (`main`, tags) export the paths it lacks to a per-run `nix-cache-export`
+volume, and `publish-cache` in `finally`, running as `nix-cache-publisher`,
+pushes them. `endlessfs-ci.yaml` binds no PVCs or node selector at all so every
+pod schedules on whichever worker has room. `endlessfs-container.yaml` and
+`endlessfs-release.yaml` bind only per-run `local-nvme` (hostpath) transfer
+volumes (`artifacts` and `nix-cache-export`, never executable checkouts and
+never Longhorn) and select `storage.xlab.now/fast-local=true`.
 
-Pull-request and merge-queue CI clones, then runs `nix-v1` Tasks: `checks` (`nix flake check`: every static check plus the plain and
+Pull-request and merge-queue CI runs `nix-v1` Tasks directly in clone mode: `checks` (`nix flake check`: every static check plus the plain and
 race Go test runs; 6 CPU/12 GiB, bursting to 12 CPU/24 GiB), `e2e`
 (`nix run .#test-e2e`, Chromium; 4 CPU/6 GiB, which schedules beside other CI on sirius, bursting to 16 CPU/16 GiB) and
 `security-freshness` (the online advisory scan). `checks` and

@@ -216,8 +216,10 @@ The imported [EndlessFS brand guidelines](./docs/brand/README.md), their visual 
 ## CI, containers, releases, and branch protection
 
 Tekton Pipelines-as-Code runs the project-owned CI and release lifecycle on the
-xlab bare-metal Talos Linux cluster. Active runs use local-NVMe source, Git, and
-Nix caches plus generous CPU and memory reservations; they invoke only the
+xlab bare-metal Talos Linux cluster. Active runs clone into pod-local
+`emptyDir` storage via `nix-v1` clone mode, use xlab's shared Nix cache (with
+`local-nvme` transfer volumes for cross-pod artifacts and cache exports on
+`main` and release runs), and invoke only the
 repository's Nix interface for build and test logic. xlab is CI compute only:
 these pipelines neither target nor configure the GKE cluster that hosts
 `drive.endlessfs.com`.

@@ -24,16 +24,6 @@ spec:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
-    - pipelineTaskName: clone
-      stepSpecs:
-        - name: clone
-          computeResources:
-            requests:
-              cpu: 500m
-              memory: 512Mi
-            limits:
-              cpu: "2"
-              memory: 2Gi
     # The tag reaches the release steps only as RELEASE_TAG, never as script
     # text: Tekton pastes $(params...) into a script before the shell parses
     # it, so a crafted tag name could run shell.
@@ -94,38 +84,12 @@ spec:
       - name: git_auth_secret
         type: string
     workspaces:
-      - name: source
       - name: artifacts
       - name: nix-cache-export
       - name: basic-auth
       - name: ghcr-docker-config
     tasks:
-      - name: clone
-        taskRef:
-          resolver: cluster
-          params:
-            - name: kind
-              value: task
-            - name: name
-              value: git-clone-v1
-            - name: namespace
-              value: tekton-pipelines
-        timeout: 5m
-        workspaces:
-          - name: output
-            workspace: source
-          - name: basic-auth
-            workspace: basic-auth
-        params:
-          - name: url
-            value: $(params.repo_url)
-          - name: revision
-            value: $(params.revision)
-          - name: depth
-            value: "0"
-
       - name: verify
-        runAfter: [clone]
         taskRef:
           resolver: cluster
           params:
@@ -135,13 +99,19 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 35m
+        timeout: 40m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
           - name: nix-cache-export
             workspace: nix-cache-export
         params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
+          - name: DEPTH
+            value: "0"
           - name: SCRIPT
             value: |
               nix run .#release-check-tag
@@ -149,10 +119,11 @@ spec:
               nix run .#security-freshness
               nix flake check --print-build-logs --max-jobs 6 --cores 2
 
-      # Builds the release assets and image beside verify, without
-      # credentials. Nothing is published until verify has passed.
+      # Builds the release assets and image beside verify in clone mode
+      # (pod-local executable emptyDir; basic-auth mounted only in nix-v1's
+      # central clone step), without publishing credentials. Nothing is
+      # published until verify has passed.
       - name: build
-        runAfter: [clone]
         taskRef:
           resolver: cluster
           params:
@@ -162,15 +133,21 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 15m
+        timeout: 20m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
           - name: artifacts
             workspace: artifacts
           - name: nix-cache-export
             workspace: nix-cache-export
         params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
+          - name: DEPTH
+            value: "0"
           - name: SCRIPT
             value: nix run .#release-assets
           - name: IMAGE
@@ -198,7 +175,7 @@ spec:
           - name: IMAGE
             value: ghcr.io/applyinnovations/endlessfs
           - name: COMMIT_SHA
-            value: $(tasks.clone.results.COMMIT_SHA)
+            value: $(params.revision)
           - name: ARCHIVE_SHA256
             value: $(tasks.build.results.ARCHIVE_SHA256)
           - name: EXTRA_TAGS
@@ -444,21 +421,13 @@ spec:
           - name: nix-cache-export
             workspace: nix-cache-export
   workspaces:
-    - name: source
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 10Gi
     # Release assets and the image archive, handed from build to the publish
     # Tasks without source or store.
     - name: artifacts
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
               storage: 5Gi
@@ -468,7 +437,7 @@ spec:
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
               storage: 20Gi

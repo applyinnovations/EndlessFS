@@ -24,16 +24,6 @@ spec:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
-    - pipelineTaskName: clone
-      stepSpecs:
-        - name: clone
-          computeResources:
-            requests:
-              cpu: 500m
-              memory: 512Mi
-            limits:
-              cpu: "2"
-              memory: 2Gi
     - pipelineTaskName: build
       podTemplate:
         hostUsers: false
@@ -91,39 +81,15 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: source
       - name: artifacts
       - name: nix-cache-export
       - name: basic-auth
       - name: ghcr-docker-config
     tasks:
-      - name: clone
-        taskRef:
-          resolver: cluster
-          params:
-            - name: kind
-              value: task
-            - name: name
-              value: git-clone-v1
-            - name: namespace
-              value: tekton-pipelines
-        timeout: 10m
-        workspaces:
-          - name: output
-            workspace: source
-          - name: basic-auth
-            workspace: basic-auth
-        params:
-          - name: url
-            value: $(params.repo_url)
-          - name: revision
-            value: $(params.revision)
-          - name: depth
-            value: "1"
-
-      # Builds the image without credentials; publish pushes the archive.
+      # Builds the image in clone mode (pod-local executable emptyDir;
+      # basic-auth mounted only in nix-v1's central clone step) without
+      # publishing credentials; publish pushes the archive.
       - name: build
-        runAfter: [clone]
         taskRef:
           resolver: cluster
           params:
@@ -133,15 +99,19 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 25m
+        timeout: 30m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
           - name: artifacts
             workspace: artifacts
           - name: nix-cache-export
             workspace: nix-cache-export
         params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
           - name: SCRIPT
             value: |
               nix run .#security-freshness
@@ -149,7 +119,6 @@ spec:
             value: .#container
 
       - name: release-cache
-        runAfter: [clone]
         taskRef:
           resolver: cluster
           params:
@@ -159,13 +128,17 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 25m
+        timeout: 30m
         workspaces:
-          - name: source
-            workspace: source
+          - name: basic-auth
+            workspace: basic-auth
           - name: nix-cache-export
             workspace: nix-cache-export
         params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
           - name: SCRIPT
             value: nix build .#release --no-link --print-build-logs
 
@@ -191,12 +164,12 @@ spec:
           - name: IMAGE
             value: ghcr.io/applyinnovations/endlessfs
           - name: COMMIT_SHA
-            value: $(tasks.clone.results.COMMIT_SHA)
+            value: $(params.revision)
           - name: ARCHIVE_SHA256
             value: $(tasks.build.results.ARCHIVE_SHA256)
           - name: EXTRA_TAGS
             value: |
-              sha-$(tasks.clone.results.COMMIT_SHA)
+              sha-$(params.revision)
               edge
     # Push runs publish what build exported to the shared Nix cache.
     finally:
@@ -214,20 +187,12 @@ spec:
           - name: nix-cache-export
             workspace: nix-cache-export
   workspaces:
-    - name: source
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 10Gi
     # The image archive, handed from build to publish without source or store.
     - name: artifacts
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
               storage: 5Gi
@@ -236,7 +201,7 @@ spec:
       volumeClaimTemplate:
         spec:
           accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
+          storageClassName: local-nvme
           resources:
             requests:
               storage: 10Gi

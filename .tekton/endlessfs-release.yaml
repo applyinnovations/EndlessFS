@@ -18,8 +18,6 @@ spec:
     serviceAccountName: tekton-build-sa
     podTemplate:
       automountServiceAccountToken: false
-      nodeSelector:
-        storage.xlab.now/fast-local: "true"
       securityContext:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
@@ -44,6 +42,22 @@ spec:
               cpu: "12"
               memory: 24Gi
     - pipelineTaskName: build
+      serviceAccountName: ci-handoff
+      podTemplate:
+        hostUsers: false
+        env:
+          - name: RELEASE_TAG
+            value: "{{ git_tag }}"
+      stepSpecs:
+        - name: run
+          computeResources:
+            requests:
+              cpu: "4"
+              memory: 8Gi
+            limits:
+              cpu: "12"
+              memory: 24Gi
+    - pipelineTaskName: build-release-assets
       serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
@@ -86,7 +100,7 @@ spec:
       - name: git_auth_secret
         type: string
     workspaces:
-      - name: artifacts
+      - name: staging-registry
       - name: cache-handoff
       - name: basic-auth
       - name: ghcr-docker-config
@@ -123,10 +137,12 @@ spec:
           - name: CACHE_HANDOFF
             value: "true"
 
-      # Builds the release assets and image beside verify in clone mode
-      # (pod-local executable emptyDir; basic-auth mounted only in nix-v1's
-      # central clone step), without publishing credentials. Nothing is
-      # published until verify has passed.
+      # Builds the container image beside verify in clone mode (pod-local
+      # executable emptyDir; basic-auth mounted only in nix-v1's central clone
+      # step), without GHCR publishing credentials. nix-v1's post-build
+      # stage-image step pushes it by digest to
+      # registry.xlab.now/staging/endlessfs/endlessfs; nothing is published
+      # until verify has passed.
       - name: build
         taskRef:
           resolver: cluster
@@ -141,8 +157,46 @@ spec:
         workspaces:
           - name: basic-auth
             workspace: basic-auth
-          - name: artifacts
-            workspace: artifacts
+          - name: staging-registry
+            workspace: staging-registry
+          - name: cache-handoff
+            workspace: cache-handoff
+        params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
+          - name: DEPTH
+            value: "0"
+          - name: SCRIPT
+            value: nix run .#release-check-tag
+          - name: IMAGE
+            value: .#container
+          - name: STAGE_NAME
+            value: endlessfs
+          - name: CACHE_HANDOFF
+            value: "true"
+
+      # Builds the pure-data release assets beside verify and build in clone
+      # mode, packs them into a minimal single-layer Docker archive, and stages
+      # it by digest to registry.xlab.now/staging/endlessfs/release-assets so
+      # github-release consumes them over the network with zero PVCs.
+      - name: build-release-assets
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: nix-v1
+            - name: namespace
+              value: tekton-buildkit
+        timeout: 20m
+        workspaces:
+          - name: basic-auth
+            workspace: basic-auth
+          - name: staging-registry
+            workspace: staging-registry
           - name: cache-handoff
             workspace: cache-handoff
         params:
@@ -154,8 +208,8 @@ spec:
             value: "0"
           - name: SCRIPT
             value: nix run .#release-assets
-          - name: IMAGE
-            value: .#container
+          - name: STAGE_NAME
+            value: release-assets
           - name: CACHE_HANDOFF
             value: "true"
 
@@ -173,8 +227,8 @@ spec:
               value: tekton-pipelines
         timeout: 10m
         workspaces:
-          - name: artifacts
-            workspace: artifacts
+          - name: staging-registry
+            workspace: staging-registry
           - name: docker-config
             workspace: ghcr-docker-config
         params:
@@ -182,24 +236,26 @@ spec:
             value: ghcr.io/applyinnovations/endlessfs
           - name: COMMIT_SHA
             value: $(params.revision)
-          - name: ARCHIVE_SHA256
-            value: $(tasks.build.results.ARCHIVE_SHA256)
+          - name: SOURCE_IMAGE
+            value: $(tasks.build.results.STAGED_IMAGE)
           - name: EXTRA_TAGS
             value: |
               $(params.release_tag)
               latest
 
-      # Creates the GitHub release, or updates its assets on a rerun. It holds
-      # the PaC App token, reads only the built assets and runs no repository
-      # code.
+      # Creates the GitHub release, or updates its assets on a rerun.
+      # fetch-assets holds only staging-registry to pull the pure-data OCI
+      # artifact by digest; unpack-assets holds no credentials and verifies
+      # OCI and SHA256SUMS digests before extracting flat regular files;
+      # release holds only the PaC App token, reads those files read-only,
+      # and runs no repository code.
       - name: github-release
         runAfter: [publish-image]
         retries: 2
         timeout: 5m
         workspaces:
-          - name: assets
-            workspace: artifacts
-            subPath: release
+          - name: staging-registry
+            workspace: staging-registry
         params:
           - name: REPO_FULL_NAME
             value: applyinnovations/EndlessFS
@@ -207,6 +263,8 @@ spec:
             value: $(params.release_tag)
           - name: GITHUB_TOKEN_SECRET_NAME
             value: $(params.git_auth_secret)
+          - name: STAGED_ASSETS
+            value: $(tasks.build-release-assets.results.STAGED_IMAGE)
         taskSpec:
           params:
             - name: REPO_FULL_NAME
@@ -215,8 +273,10 @@ spec:
               type: string
             - name: GITHUB_TOKEN_SECRET_NAME
               type: string
+            - name: STAGED_ASSETS
+              type: string
           workspaces:
-            - name: assets
+            - name: staging-registry
               readOnly: true
           results:
             - name: RELEASE_URL
@@ -225,9 +285,357 @@ spec:
             - name: work
               emptyDir:
                 sizeLimit: 1Gi
+            - name: oci-in
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: assets
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: tmp
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: pod-info
+              downwardAPI:
+                items:
+                  - path: labels
+                    fieldRef:
+                      fieldPath: metadata.labels
           steps:
+            # Pulls the pure-data staged release assets by digest from
+            # registry.xlab.now/staging/<repo>/release-assets. Holds only
+            # staging-registry (step-isolated), never the GitHub token.
+            - name: fetch-assets
+              image: quay.io/skopeo/stable@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4
+              securityContext:
+                privileged: false
+                allowPrivilegeEscalation: false
+                runAsUser: 0
+                runAsGroup: 0
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              computeResources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
+              workspaces:
+                - name: staging-registry
+              volumeMounts:
+                - name: oci-in
+                  mountPath: /oci-in
+                - name: tmp
+                  mountPath: /tmp
+                - name: pod-info
+                  mountPath: /etc/pod-info
+                  readOnly: true
+              env:
+                - name: CI_SCRATCH
+                  value: /tmp
+                - name: STAGED_ASSETS
+                  value: $(params.STAGED_ASSETS)
+                - name: STAGE_AUTH
+                  value: $(workspaces.staging-registry.path)
+                - name: STAGE_LABELS
+                  value: /etc/pod-info/labels
+              script: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                chmod 1777 "${CI_SCRATCH}"
+                wipe_scratch() { chmod -R u+w "${CI_SCRATCH}" 2>/dev/null || true; find "${CI_SCRATCH}" -mindepth 1 -delete 2>/dev/null || true; }
+                trap wipe_scratch EXIT
+                repository=""
+                while IFS= read -r label; do
+                  case "${label}" in
+                    pipelinesascode.tekton.dev/repository=*) repository="${label#*=}"; repository="${repository//\"/}" ;;
+                  esac
+                done < "${STAGE_LABELS}"
+                [[ "${repository}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || {
+                  echo "STAGED_ASSETS needs a Pipelines-as-Code run (no repository label)" >&2; exit 2;
+                }
+                [[ "${STAGED_ASSETS}" =~ ^registry\.xlab\.now/staging/${repository}/release-assets@sha256:[0-9a-f]{64}$ ]] || {
+                  echo "STAGED_ASSETS must be registry.xlab.now/staging/${repository}/release-assets@<manifest digest>" >&2; exit 2;
+                }
+                if [ -n "${STAGE_AUTH:-}" ] && [ -f "${STAGE_AUTH}/config.json" ]; then
+                  authfile="${STAGE_AUTH}/config.json"
+                elif [ -n "${STAGE_AUTH:-}" ] && [ -f "${STAGE_AUTH}/.dockerconfigjson" ]; then
+                  authfile="${STAGE_AUTH}/.dockerconfigjson"
+                else
+                  echo "staging-registry workspace is missing its config" >&2; exit 2;
+                fi
+                temporary="$(mktemp -d "${CI_SCRATCH}/fetch.XXXXXXXX")"
+                printf '%s\n' '{"default":[{"type":"insecureAcceptAnything"}]}' > "${temporary}/policy.json"
+                skopeo --tmpdir "${temporary}" --policy "${temporary}/policy.json" copy \
+                  --authfile "${authfile}" --src-tls-verify=true --retry-times 3 \
+                  "docker://${STAGED_ASSETS}" "oci:/oci-in/image"
+                chmod -R a+rwX /oci-in/image
+            # Credential-free unpacker: verifies OCI manifest and layer blob
+            # SHA-256 digests, extracts only flat regular files, and checks
+            # SHA256SUMS before the release step reads them.
+            - name: unpack-assets
+              image: docker.io/library/golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 65532
+                runAsGroup: 65532
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              computeResources:
+                requests:
+                  cpu: 500m
+                  memory: 512Mi
+                limits:
+                  cpu: "2"
+                  memory: 1Gi
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                - name: oci-in
+                  mountPath: /oci-in
+                - name: assets
+                  mountPath: /assets
+              env:
+                - name: HOME
+                  value: /work
+                - name: GOCACHE
+                  value: /work/cache
+                - name: GOTMPDIR
+                  value: /work
+                - name: GOTOOLCHAIN
+                  value: local
+                - name: GOFLAGS
+                  value: -mod=mod
+                - name: CGO_ENABLED
+                  value: "0"
+                - name: OCI_DIR
+                  value: /oci-in/image
+                - name: ASSETS_DIR
+                  value: /assets
+              script: |
+                #!/bin/sh
+                set -eu
+                trap 'rm -rf /oci-in/image /work/unpack.go 2>/dev/null || true' EXIT
+                cat > /work/unpack.go <<'GO'
+                package main
+
+                import (
+                	"archive/tar"
+                	"bufio"
+                	"compress/gzip"
+                	"crypto/sha256"
+                	"encoding/hex"
+                	"encoding/json"
+                	"fmt"
+                	"io"
+                	"os"
+                	"path/filepath"
+                	"regexp"
+                	"strings"
+                )
+
+                const (
+                	maxManifestBytes = 1 << 20
+                	maxFileBytes     = 512 << 20
+                	maxTotalBytes    = 1 << 30
+                )
+
+                var (
+                	digestRe = regexp.MustCompile(`^sha256:([0-9a-f]{64})$`)
+                	sumRe    = regexp.MustCompile(`^([0-9a-f]{64})  ([^/\\]+)$`)
+                )
+
+                type descriptor struct {
+                	Digest string `json:"digest"`
+                }
+
+                type ociIndex struct {
+                	Manifests []descriptor `json:"manifests"`
+                }
+
+                type ociManifest struct {
+                	Layers []descriptor `json:"layers"`
+                }
+
+                func fail(format string, args ...any) {
+                	fmt.Fprintf(os.Stderr, format+"\n", args...)
+                	os.Exit(1)
+                }
+
+                func verifyBlob(ociDir, digest string, maxBytes int64) string {
+                	m := digestRe.FindStringSubmatch(digest)
+                	if m == nil {
+                		fail("invalid OCI digest: %q", digest)
+                	}
+                	blobPath := filepath.Join(ociDir, "blobs", "sha256", m[1])
+                	info, err := os.Lstat(blobPath)
+                	if err != nil || !info.Mode().IsRegular() {
+                		fail("missing or non-regular blob %s", digest)
+                	}
+                	if info.Size() > maxBytes {
+                		fail("blob %s exceeds limit (%d > %d)", digest, info.Size(), maxBytes)
+                	}
+                	f, err := os.Open(blobPath)
+                	if err != nil {
+                		fail("open blob %s: %v", digest, err)
+                	}
+                	defer f.Close()
+                	h := sha256.New()
+                	n, err := io.Copy(h, io.LimitReader(f, maxBytes+1))
+                	if err != nil {
+                		fail("read blob %s: %v", digest, err)
+                	}
+                	if n > maxBytes {
+                		fail("blob %s exceeded limit while reading", digest)
+                	}
+                	if actual := hex.EncodeToString(h.Sum(nil)); actual != m[1] {
+                		fail("blob digest mismatch: expected %s, got sha256:%s", digest, actual)
+                	}
+                	return blobPath
+                }
+
+                func main() {
+                	ociDir, outDir := os.Getenv("OCI_DIR"), os.Getenv("ASSETS_DIR")
+                	indexPath := filepath.Join(ociDir, "index.json")
+                	info, err := os.Lstat(indexPath)
+                	if err != nil || !info.Mode().IsRegular() || info.Size() > maxManifestBytes {
+                		fail("missing or invalid OCI index.json")
+                	}
+                	indexRaw, err := os.ReadFile(indexPath)
+                	if err != nil {
+                		fail("read index.json: %v", err)
+                	}
+                	var idx ociIndex
+                	if err := json.Unmarshal(indexRaw, &idx); err != nil || len(idx.Manifests) != 1 {
+                		fail("expected exactly one manifest in OCI index")
+                	}
+                	manifestPath := verifyBlob(ociDir, idx.Manifests[0].Digest, maxManifestBytes)
+                	manifestRaw, err := os.ReadFile(manifestPath)
+                	if err != nil {
+                		fail("read manifest: %v", err)
+                	}
+                	var manifest ociManifest
+                	if err := json.Unmarshal(manifestRaw, &manifest); err != nil || len(manifest.Layers) != 1 {
+                		fail("expected exactly one layer in OCI manifest")
+                	}
+                	layerPath := verifyBlob(ociDir, manifest.Layers[0].Digest, maxTotalBytes)
+                	layerFile, err := os.Open(layerPath)
+                	if err != nil {
+                		fail("open layer: %v", err)
+                	}
+                	defer layerFile.Close()
+                	br := bufio.NewReader(layerFile)
+                	magic, err := br.Peek(2)
+                	if err != nil {
+                		fail("peek layer: %v", err)
+                	}
+                	var stream io.Reader = br
+                	if magic[0] == 0x1f && magic[1] == 0x8b {
+                		gz, err := gzip.NewReader(br)
+                		if err != nil {
+                			fail("gzip reader: %v", err)
+                		}
+                		defer gz.Close()
+                		stream = io.LimitReader(gz, maxTotalBytes+1)
+                	}
+                	tr := tar.NewReader(stream)
+                	digests := map[string]string{}
+                	var totalBytes int64
+                	for {
+                		hdr, err := tr.Next()
+                		if err == io.EOF {
+                			break
+                		}
+                		if err != nil {
+                			fail("read layer tar: %v", err)
+                		}
+                		name := strings.TrimPrefix(hdr.Name, "./")
+                		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+                			fail("invalid tar member name: %q", hdr.Name)
+                		}
+                		if hdr.Typeflag != tar.TypeReg {
+                			fail("tar member must be a regular file: %s", name)
+                		}
+                		if _, dup := digests[name]; dup {
+                			fail("duplicate tar member: %s", name)
+                		}
+                		if hdr.Size < 0 || hdr.Size > maxFileBytes {
+                			fail("tar member %s exceeds limit (%d > %d)", name, hdr.Size, maxFileBytes)
+                		}
+                		destPath := filepath.Join(outDir, name)
+                		out, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+                		if err != nil {
+                			fail("create %s: %v", name, err)
+                		}
+                		h := sha256.New()
+                		n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(tr, maxFileBytes+1))
+                		closeErr := out.Close()
+                		if copyErr != nil || closeErr != nil {
+                			fail("write %s: %v / %v", name, copyErr, closeErr)
+                		}
+                		if n != hdr.Size {
+                			fail("size mismatch extracting %s: %d != %d", name, n, hdr.Size)
+                		}
+                		totalBytes += n
+                		if totalBytes > maxTotalBytes {
+                			fail("extracted assets exceed total limit (%d > %d)", totalBytes, maxTotalBytes)
+                		}
+                		digests[name] = hex.EncodeToString(h.Sum(nil))
+                	}
+                	if _, ok := digests["SHA256SUMS"]; !ok {
+                		fail("staged release assets missing SHA256SUMS")
+                	}
+                	sumsRaw, err := os.ReadFile(filepath.Join(outDir, "SHA256SUMS"))
+                	if err != nil {
+                		fail("read SHA256SUMS: %v", err)
+                	}
+                	verified := map[string]bool{}
+                	for _, line := range strings.Split(strings.TrimRight(string(sumsRaw), "\n"), "\n") {
+                		if line == "" {
+                			continue
+                		}
+                		m := sumRe.FindStringSubmatch(line)
+                		if m == nil {
+                			fail("malformed SHA256SUMS line: %q", line)
+                		}
+                		want, fname := m[1], m[2]
+                		if fname == "SHA256SUMS" || verified[fname] {
+                			fail("invalid or duplicate SHA256SUMS entry: %s", fname)
+                		}
+                		got, ok := digests[fname]
+                		if !ok {
+                			fail("SHA256SUMS references missing asset: %s", fname)
+                		}
+                		if got != want {
+                			fail("SHA256SUMS mismatch for %s: expected %s, got %s", fname, want, got)
+                		}
+                		verified[fname] = true
+                	}
+                	if len(verified) == 0 {
+                		fail("SHA256SUMS listed no assets")
+                	}
+                	for name := range digests {
+                		if name != "SHA256SUMS" && !verified[name] {
+                			fail("unexpected asset not listed in SHA256SUMS: %s", name)
+                		}
+                	}
+                	fmt.Printf("unpacked and verified %d release assets\n", len(digests))
+                }
+                GO
+                cd /work
+                go run unpack.go
             # Pinned Go toolchain with only the standard library; it compiles
-            # the program below, never repository code.
+            # the program below, never repository code, and holds only the
+            # GitHub App token (never staging-registry).
             - name: release
               image: docker.io/library/golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb
               securityContext:
@@ -251,6 +659,9 @@ spec:
               volumeMounts:
                 - name: work
                   mountPath: /work
+                - name: assets
+                  mountPath: /assets
+                  readOnly: true
               env:
                 - name: HOME
                   value: /work
@@ -274,7 +685,7 @@ spec:
                 - name: TAG_NAME
                   value: $(params.TAG_NAME)
                 - name: ASSETS
-                  value: $(workspaces.assets.path)
+                  value: /assets
                 - name: RELEASE_URL_RESULT
                   value: $(results.RELEASE_URL.path)
               script: |
@@ -411,7 +822,8 @@ spec:
                 GO
                 cd /work
                 go run main.go
-    # Push runs publish what verify and build exported to the shared Nix cache.
+    # Push runs publish what verify, build and build-release-assets exported to
+    # the shared Nix cache.
     finally:
       - name: publish-cache
         taskRef:
@@ -427,18 +839,14 @@ spec:
           - name: cache-handoff
             workspace: cache-handoff
   workspaces:
-    # Release assets and the image archive, handed from build to the publish
-    # Tasks without source or store.
-    - name: artifacts
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 5Gi
-    # Garage ci-handoff credentials for handing Nix cache exports from verify
-    # and build to publish-cache without a PVC.
+    # Staging registry credentials (registry.xlab.now/staging/ only) for handing
+    # the built image and pure-data release assets from build /
+    # build-release-assets to publish-image and github-release without a PVC.
+    - name: staging-registry
+      secret:
+        secretName: registry-staging
+    # Garage ci-handoff credentials for handing Nix cache exports from verify,
+    # build and build-release-assets to publish-cache without a PVC.
     - name: cache-handoff
       secret:
         secretName: ci-handoff

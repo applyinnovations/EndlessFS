@@ -18,8 +18,6 @@ spec:
     serviceAccountName: tekton-build-sa
     podTemplate:
       automountServiceAccountToken: false
-      nodeSelector:
-        storage.xlab.now/fast-local: "true"
       securityContext:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
@@ -83,14 +81,16 @@ spec:
       - name: revision
         type: string
     workspaces:
-      - name: artifacts
+      - name: staging-registry
       - name: cache-handoff
       - name: basic-auth
       - name: ghcr-docker-config
     tasks:
       # Builds the image in clone mode (pod-local executable emptyDir;
       # basic-auth mounted only in nix-v1's central clone step) without
-      # publishing credentials; publish pushes the archive.
+      # GHCR publishing credentials; nix-v1's post-build stage-image step
+      # pushes the image by digest to registry.xlab.now/staging/endlessfs/
+      # and publish copies it from there to GHCR with zero PVCs.
       - name: build
         taskRef:
           resolver: cluster
@@ -105,8 +105,8 @@ spec:
         workspaces:
           - name: basic-auth
             workspace: basic-auth
-          - name: artifacts
-            workspace: artifacts
+          - name: staging-registry
+            workspace: staging-registry
           - name: cache-handoff
             workspace: cache-handoff
         params:
@@ -119,6 +119,8 @@ spec:
               nix run .#security-freshness
           - name: IMAGE
             value: .#container
+          - name: STAGE_NAME
+            value: endlessfs
           - name: CACHE_HANDOFF
             value: "true"
 
@@ -162,8 +164,8 @@ spec:
               value: tekton-pipelines
         timeout: 10m
         workspaces:
-          - name: artifacts
-            workspace: artifacts
+          - name: staging-registry
+            workspace: staging-registry
           - name: docker-config
             workspace: ghcr-docker-config
         params:
@@ -171,8 +173,8 @@ spec:
             value: ghcr.io/applyinnovations/endlessfs
           - name: COMMIT_SHA
             value: $(params.revision)
-          - name: ARCHIVE_SHA256
-            value: $(tasks.build.results.ARCHIVE_SHA256)
+          - name: SOURCE_IMAGE
+            value: $(tasks.build.results.STAGED_IMAGE)
           - name: EXTRA_TAGS
             value: |
               sha-$(params.revision)
@@ -193,15 +195,12 @@ spec:
           - name: cache-handoff
             workspace: cache-handoff
   workspaces:
-    # The image archive, handed from build to publish without source or store.
-    - name: artifacts
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 5Gi
+    # Staging registry credentials (registry.xlab.now/staging/ only) for handing
+    # the built image from build's post-build stage-image step to publish by
+    # digest without a PVC.
+    - name: staging-registry
+      secret:
+        secretName: registry-staging
     # Garage ci-handoff credentials for handing Nix cache exports from build
     # and release-cache to publish-cache without a PVC.
     - name: cache-handoff

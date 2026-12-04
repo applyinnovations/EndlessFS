@@ -25,11 +25,9 @@ runs (`main`, tags) upload the paths it lacks to the Garage `ci-handoff` bucket
 (`CACHE_HANDOFF: "true"`, `serviceAccountName: ci-handoff`, Secret
 `ci-handoff`), and `publish-cache` in `finally`, running as
 `nix-cache-publisher`, downloads and pushes them without a `nix-cache-export`
-PVC. `endlessfs-ci.yaml` binds no PVCs or node selector at all so every pod
-schedules on whichever worker has room. `endlessfs-container.yaml` and
-`endlessfs-release.yaml` bind only a per-run `local-nvme` (hostpath) `artifacts`
-transfer volume (never executable checkouts, never `nix-cache-export`, and never
-Longhorn) and select `storage.xlab.now/fast-local=true`.
+PVC. All three active pipelines (`endlessfs-ci.yaml`, `endlessfs-container.yaml`
+and `endlessfs-release.yaml`) bind zero PVCs and leave `nodeSelector` unset so
+every pod schedules on whichever worker has room.
 
 Pull-request and merge-queue CI runs `nix-v1` Tasks directly in clone mode: `checks` (`nix flake check`: every static check plus the plain and
 race Go test runs; 6 CPU/12 GiB, bursting to 12 CPU/24 GiB), `e2e`
@@ -49,32 +47,44 @@ publishing from merge-queue branches.
 
 ## Authentication boundary
 
-No pod that runs repository code holds a credential. Building and publishing
-are separate Tasks that share only a per-run `artifacts` volume:
+No step that runs repository code holds a publishing or staging credential.
+Building and publishing are separate Tasks that hand off artifacts by digest
+through `registry.xlab.now/staging/endlessfs/` (`registry-staging`, mounted only
+in post-build/pre-release transfer steps) with zero PVCs:
 
-- `endlessfs-container`: `build` (`nix-v1`, `IMAGE=.#container`) runs the
-  advisory freshness check and exports `image.oci.tar`; `publish`
-  (`oci-publish-v1`) checks its `ARCHIVE_SHA256` and pushes the commit SHA,
-  `sha-<commit>` and `edge` tags.
-- `endlessfs-release`: `verify` and `build` (`nix-v1`) run side by side;
-  `build` copies the `.#release` assets to `artifacts/release`
-  (`nix run .#release-assets`) and exports the image. Both get the tag only as
-  the `RELEASE_TAG` environment variable and check it first
-  (`nix run .#release-check-tag`): Tekton pastes `$(params...)` into script
-  text before the shell parses it, so a crafted tag could otherwise run shell.
-  The pipeline policy rejects `$(params...)`, `$(tasks...)`, `$(context...)`
-  and `{{ ... }}` in any `SCRIPT`. After both pass, `publish-image` (`oci-publish-v1`) pushes the commit
-  SHA, `vX.Y.Z` and `latest` tags, then `github-release` creates the release
-  with generated notes (or, on a rerun, replaces its assets). That Task is
-  defined inline: a standard-library Go program compiled by a pinned Go image,
-  holding the PaC App token, reading only `artifacts/release`.
+- `endlessfs-container`: `build` (`nix-v1`, `IMAGE=.#container`,
+  `STAGE_NAME=endlessfs`) runs the advisory freshness check and stages the built
+  image by digest in `nix-v1`'s post-build `stage-image` step; `publish`
+  (`oci-publish-v1`) pulls `SOURCE_IMAGE` using `staging-registry`
+  (`--src-authfile`) and copies it by digest to GHCR using `ghcr-docker-config`
+  (`--dest-authfile`), verifying the commit SHA, `sha-<commit>` and `edge` tags
+  all match the staged manifest digest.
+- `endlessfs-release`: `verify`, `build` and `build-release-assets` (`nix-v1`)
+  run side by side. `build` builds and stages `.#container`
+  (`STAGE_NAME=endlessfs`); `build-release-assets` runs `nix run .#release-assets`,
+  packing the pure-data `.#release` files into a minimal single-layer Docker
+  archive that `nix-v1` stages by digest (`STAGE_NAME=release-assets`). All
+  three get the tag only as the `RELEASE_TAG` environment variable and check it
+  first (`nix run .#release-check-tag`): Tekton pastes `$(params...)` into
+  script text before the shell parses it, so a crafted tag could otherwise run
+  shell. The pipeline policy rejects `$(params...)`, `$(tasks...)`,
+  `$(context...)` and `{{ ... }}` in any `SCRIPT`. After `verify` and `build`
+  pass, `publish-image` (`oci-publish-v1`) copies `SOURCE_IMAGE` to GHCR for the
+  commit SHA, `vX.Y.Z` and `latest` tags; then `github-release` creates the
+  release with generated notes (or, on a rerun, replaces its assets). That
+  inline Task isolates credentials per step: `fetch-assets` holds only
+  `staging-registry` to pull the pure-data OCI artifact by digest into a
+  pod-local `emptyDir`; `unpack-assets` holds no credentials and verifies OCI
+  blob digests and `SHA256SUMS` before extracting flat regular files; `release`
+  holds only the PaC App token and uploads those files read-only.
 
-`oci-publish-v1` reads the `ghcr-push-credentials` dockerconfigjson
-Secret (GHCR, classic PAT with only `write:packages`; GHCR rejects App tokens).
-The App token in the per-run PaC Secret is used for cloning and, in
-`github-release`, for release creation and asset upload; the App needs
-`contents: write`. Neither credential is bound in pull-request or merge-queue
-CI. `nix run .#pipeline-policy` enforces these boundaries.
+`oci-publish-v1` reads `ghcr-push-credentials` (GHCR, classic PAT with only
+`write:packages`; GHCR rejects App tokens) and `registry-staging` (scoped to
+`staging/` on `registry.xlab.now`). The App token in the per-run PaC Secret is
+used for cloning and, in `github-release`'s `release` step, for release creation
+and asset upload; the App needs `contents: write`. None of these publishing or
+staging credentials are bound in pull-request or merge-queue CI. `nix run
+.#pipeline-policy` enforces these boundaries.
 
 Applying `.github/rulesets/*.json` remains an
 explicit administrator action with a separate, short-lived Administration token

@@ -250,17 +250,10 @@
             echo "$pipeline must use only the standard v1 Tasks, not: $unexpected_tasks" >&2
             exit 1
           fi
-          # Per-run cross-pod transfer volumes use local-nvme (hostpath), never
-          # a Longhorn or legacy class.
-          yq -e '[.spec.workspaces[] | select(has("volumeClaimTemplate")) | .volumeClaimTemplate.spec.storageClassName] | all_c(. == "local-nvme")' "$pipeline" >/dev/null
-          if [ "$pipeline" = .tekton/endlessfs-ci.yaml ]; then
-            # PR and merge-queue CI bind no PVCs and leave nodeSelector unset so
-            # every nix-v1 pod schedules on whichever worker has room.
-            yq -e '[.spec.workspaces[] | select(has("volumeClaimTemplate"))] | length == 0' "$pipeline" >/dev/null
-            yq -e '(.spec.taskRunTemplate.podTemplate.nodeSelector // {}) | has("storage.xlab.now/fast-local") | not' "$pipeline" >/dev/null
-          else
-            yq -e '.spec.taskRunTemplate.podTemplate.nodeSelector."storage.xlab.now/fast-local" == "true"' "$pipeline" >/dev/null
-          fi
+          # All active pipelines bind zero PVCs and leave nodeSelector unset so
+          # every pod schedules on whichever worker has room.
+          yq -e '[(.spec.workspaces // [])[] | select(has("volumeClaimTemplate"))] | length == 0' "$pipeline" >/dev/null
+          yq -e '(.spec.taskRunTemplate.podTemplate.nodeSelector // {}) | has("storage.xlab.now/fast-local") | not' "$pipeline" >/dev/null
           if yq -e '.spec.workspaces[] | select(has("persistentVolumeClaim"))' "$pipeline" >/dev/null 2>&1; then
             echo "$pipeline must not bind a shared PersistentVolumeClaim" >&2
             exit 1
@@ -270,14 +263,15 @@
           # step), and holds no publishing credential workspace.
           for task in $(yq -r '.spec.pipelineSpec.tasks[] | select(.taskRef.params[] | select(.name == "name" and .value == "nix-v1")) | .name' "$pipeline"); do
             yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .podTemplate.hostUsers == false" "$pipeline" >/dev/null
-            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [.workspaces[].name] - [\"basic-auth\", \"artifacts\", \"cache-handoff\"] | length == 0" "$pipeline" >/dev/null
+            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [.workspaces[].name] - [\"basic-auth\", \"cache-handoff\", \"staging-registry\"] | length == 0" "$pipeline" >/dev/null
             yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .workspaces[] | select(.name == \"basic-auth\") | .workspace == \"basic-auth\"" "$pipeline" >/dev/null
             yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"URL\") | .value == \"\$(params.repo_url)\"" "$pipeline" >/dev/null
             yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"REVISION\") | .value == \"\$(params.revision)\"" "$pipeline" >/dev/null
           done
-          # No active pipeline binds a per-run nix-cache-export PVC; push runs
-          # hand Nix cache exports through the Garage ci-handoff bucket.
-          yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export")] | length == 0' "$pipeline" >/dev/null
+          # No active pipeline binds a per-run nix-cache-export or artifacts PVC;
+          # push runs hand Nix cache exports through Garage ci-handoff and built
+          # images/release assets through registry-staging.
+          yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export" or .name == "artifacts")] | length == 0' "$pipeline" >/dev/null
           # Only publish-cache, under the nix-cache-publisher account, writes
           # the shared Nix cache (main pushes and releases; endlessfs-ci never).
           if [ "$pipeline" != .tekton/endlessfs-ci.yaml ]; then
@@ -317,7 +311,7 @@
         # so endlessfs-ci never publishes to the shared Nix cache.
         yq -e '[((.spec.pipelineSpec.tasks // [])[], (.spec.pipelineSpec.finally // [])[]) | select(.name == "publish-cache" or ((.taskRef.params // []) | any_c(.name == "name" and (.value | test("^nix-cache-publish")))))] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '[(.spec.taskRunSpecs // [])[] | select(.serviceAccountName == "nix-cache-publisher" or .serviceAccountName == "ci-handoff")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
-        yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export" or .name == "cache-handoff")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export" or .name == "cache-handoff" or .name == "staging-registry")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
 
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[push]"' .tekton/endlessfs-container.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[main]"' .tekton/endlessfs-container.yaml >/dev/null
@@ -335,8 +329,12 @@
         printf '%s\n' "$release_verify_script" | rg -Fx 'nix run .#release-check-tag' >/dev/null
         printf '%s\n' "$release_verify_script" | rg -F 'nix run .#test-migration -- "$RELEASE_TAG"' >/dev/null
         release_build_script="$(yq -r '.spec.pipelineSpec.tasks[] | select(.name == "build") | .params[] | select(.name == "SCRIPT") | .value' .tekton/endlessfs-release.yaml)"
-        printf '%s\n' "$release_build_script" | rg -Fx 'nix run .#release-assets' >/dev/null
-        for task in verify build; do
+        printf '%s\n' "$release_build_script" | rg -Fx 'nix run .#release-check-tag' >/dev/null
+        release_assets_script="$(yq -r '.spec.pipelineSpec.tasks[] | select(.name == "build-release-assets") | .params[] | select(.name == "SCRIPT") | .value' .tekton/endlessfs-release.yaml)"
+        printf '%s\n' "$release_assets_script" | rg -Fx 'nix run .#release-assets' >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build-release-assets") | .params[] | select(.name == "STAGE_NAME") | .value == "release-assets"' .tekton/endlessfs-release.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build-release-assets") | .workspaces[] | select(.name == "staging-registry") | .workspace == "staging-registry"' .tekton/endlessfs-release.yaml >/dev/null
+        for task in verify build build-release-assets; do
           yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .podTemplate.env[] | select(.name == \"RELEASE_TAG\") | .value == \"{{ git_tag }}\"" .tekton/endlessfs-release.yaml >/dev/null
         done
         # Tekton and PaC paste $(params...), $(tasks...) and {{ ... }} into
@@ -349,16 +347,20 @@
           fi
         done
 
-        # Images are built without credentials and pushed by oci-publish-v1
-        # only after the build (and, for releases, verification) succeeded.
+        # Images are built without GHCR credentials, staged by digest via
+        # registry-staging, and pushed by oci-publish-v1 only after the build
+        # (and, for releases, verification) succeeded.
         check_image_publish() {
           pipeline="$1"
           task="$2"
           tags="$3"
           shift 3
           yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build") | .params[] | select(.name == "IMAGE") | .value == ".#container"' "$pipeline" >/dev/null
+          yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build") | .params[] | select(.name == "STAGE_NAME") | .value == "endlessfs"' "$pipeline" >/dev/null
+          yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build") | .workspaces[] | select(.name == "staging-registry") | .workspace == "staging-registry"' "$pipeline" >/dev/null
           yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | (.params[] | select(.name == \"IMAGE\") | .value == \"ghcr.io/applyinnovations/endlessfs\")" "$pipeline" >/dev/null
-          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | (.params[] | select(.name == \"ARCHIVE_SHA256\") | .value == \"\$(tasks.build.results.ARCHIVE_SHA256)\")" "$pipeline" >/dev/null
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | (.params[] | select(.name == \"SOURCE_IMAGE\") | .value == \"\$(tasks.build.results.STAGED_IMAGE)\")" "$pipeline" >/dev/null
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .workspaces[] | select(.name == \"staging-registry\") | .workspace == \"staging-registry\"" "$pipeline" >/dev/null
           actual_tags="$(yq -r ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"EXTRA_TAGS\") | .value" "$pipeline" | sed '/^$/d')"
           if [ "$actual_tags" != "$tags" ]; then
             echo "$pipeline $task must publish exactly: $tags" >&2
@@ -376,20 +378,27 @@
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "publish-image") | .retries >= 2' .tekton/endlessfs-release.yaml >/dev/null
         for pipeline in .tekton/endlessfs-container.yaml .tekton/endlessfs-release.yaml; do
           yq -e '.spec.workspaces[] | select(.name == "ghcr-docker-config") | .secret.secretName == "ghcr-push-credentials"' "$pipeline" >/dev/null
+          yq -e '.spec.workspaces[] | select(.name == "staging-registry") | .secret.secretName == "registry-staging"' "$pipeline" >/dev/null
         done
 
-        # The GitHub release Task holds the App token, so it reads only the
-        # built assets and runs after the image is published.
+        # The GitHub release Task isolates credentials per step: fetch-assets
+        # holds only staging-registry, unpack-assets holds no credentials, and
+        # release holds only the PaC App token (reading extracted assets
+        # read-only) after the image is published.
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "github-release") | .retries >= 2' .tekton/endlessfs-release.yaml >/dev/null
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "github-release") | .runAfter | (length == 1 and .[0] == "publish-image")' .tekton/endlessfs-release.yaml >/dev/null
-        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "github-release") | .workspaces | (length == 1 and .[0].name == "assets" and .[0].workspace == "artifacts" and .[0].subPath == "release")' .tekton/endlessfs-release.yaml >/dev/null
+        # Tekton, not the shell, expands this task result reference.
+        # shellcheck disable=SC2016
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "github-release") | .params[] | select(.name == "STAGED_ASSETS") | .value == "$(tasks.build-release-assets.results.STAGED_IMAGE)"' .tekton/endlessfs-release.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "github-release") | .workspaces | (length == 1 and .[0].name == "staging-registry" and .[0].workspace == "staging-registry")' .tekton/endlessfs-release.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "github-release") | [.taskSpec.steps[] | select(has("workspaces")) | .name] | (length == 1 and .[0] == "fetch-assets")' .tekton/endlessfs-release.yaml >/dev/null
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "github-release") | .taskSpec.steps[] | .image | test("@sha256:[0-9a-f]{64}$")' .tekton/endlessfs-release.yaml >/dev/null
         if [ "$(rg -c 'secretKeyRef' .tekton/endlessfs-release.yaml)" != 1 ]; then
           echo "only the GitHub release Task may read the App token" >&2
           exit 1
         fi
-        if rg -n 'ghcr-docker-config|github-packages|secretKeyRef' .tekton/endlessfs-ci.yaml; then
-          echo "pull-request and merge-queue CI must not receive publishing credentials" >&2
+        if rg -n 'ghcr-docker-config|github-packages|registry-staging|secretKeyRef' .tekton/endlessfs-ci.yaml; then
+          echo "pull-request and merge-queue CI must not receive publishing or staging credentials" >&2
           exit 1
         fi
 
@@ -1128,20 +1137,68 @@
 
           release-check-tag = mkTask "endlessfs-release-check-tag" [ ] releaseTagCheck;
 
-          # Builds the release assets into the image-export workspace that
-          # the release pipeline's build task passes as CI_ARTIFACTS_PATH.
-          release-assets = mkTask "endlessfs-release-assets" [ pkgs.nix pkgs.coreutils ] (
-            releaseTagCheck
-            + ''
-              artifacts="''${CI_ARTIFACTS_PATH:?CI_ARTIFACTS_PATH must name the artifacts workspace}"
-              result="$(mktemp -d "''${TMPDIR:-/tmp}/endlessfs-release.XXXXXX")/result"
-              nix build .#release --out-link "$result" --print-build-logs
-              rm -rf "$artifacts/release"
-              mkdir "$artifacts/release"
-              cp -L "$result"/* "$artifacts/release/"
-              chmod -R a+rX "$artifacts/release"
-            ''
-          );
+          # Builds the release assets. In nix-v1 staging mode (CI_STAGE_NAME
+          # set), packs the pure-data assets into a minimal single-layer Docker
+          # archive linked at $CI_ARTIFACTS_PATH/.nix-result so nix-v1 stages
+          # them to registry.xlab.now/staging/ with zero PVCs; otherwise copies
+          # them into $CI_ARTIFACTS_PATH/release.
+          release-assets =
+            mkTask "endlessfs-release-assets"
+              [
+                pkgs.nix
+                pkgs.coreutils
+                pkgs.gnutar
+              ]
+              (
+                releaseTagCheck
+                + ''
+                  artifacts="''${CI_ARTIFACTS_PATH:?CI_ARTIFACTS_PATH must name the artifacts workspace}"
+                  workdir="$(mktemp -d "''${TMPDIR:-/tmp}/endlessfs-release.XXXXXX")"
+                  trap 'rm -rf "$workdir"' EXIT
+                  result="$workdir/result"
+                  nix build .#release --out-link "$result" --print-build-logs
+                  if [ -n "''${CI_STAGE_NAME:-}" ]; then
+                    stage="$(mktemp -d "$artifacts/.pack-release-assets.XXXXXX")"
+                    trap 'rm -rf "$workdir" "$stage"' EXIT
+                    mkdir -p "$stage/payload" "$stage/docker"
+                    cp -L "$result"/* "$stage/payload/"
+                    chmod -R a+rX "$stage/payload"
+                    (
+                      cd "$stage/payload"
+                      for entry in *; do
+                        [ -f "$entry" ] && [ ! -L "$entry" ] || {
+                          echo "release asset must be a regular file: $entry" >&2
+                          exit 2
+                        }
+                      done
+                      tar --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner \
+                        -cf "$stage/layer.tar" -- *
+                    )
+                    layer_sha="$(sha256sum "$stage/layer.tar" | cut -d' ' -f1)"
+                    printf '{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}\n' \
+                      "$layer_sha" > "$stage/config.json"
+                    config_sha="$(sha256sum "$stage/config.json" | cut -d' ' -f1)"
+                    mv "$stage/config.json" "$stage/docker/$config_sha.json"
+                    mv "$stage/layer.tar" "$stage/docker/$layer_sha.tar"
+                    printf '[{"Config":"%s.json","RepoTags":["release-assets:latest"],"Layers":["%s.tar"]}]\n' \
+                      "$config_sha" "$layer_sha" > "$stage/docker/manifest.json"
+                    tar --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner \
+                      -C "$stage/docker" -cf "$stage/release-assets.tar" \
+                      manifest.json "$config_sha.json" "$layer_sha.tar"
+                    archive_sha="$(sha256sum "$stage/release-assets.tar" | cut -d' ' -f1)"
+                    hash32="''${archive_sha:0:32}"
+                    target="$hash32-release-assets.tar"
+                    chmod 0644 "$stage/release-assets.tar"
+                    mv "$stage/release-assets.tar" "$artifacts/$target"
+                    ln -sfn "$target" "$artifacts/.nix-result"
+                  else
+                    rm -rf "$artifacts/release"
+                    mkdir "$artifacts/release"
+                    cp -L "$result"/* "$artifacts/release/"
+                    chmod -R a+rX "$artifacts/release"
+                  fi
+                ''
+              );
 
           security-freshness =
             mkTask "endlessfs-security-freshness"

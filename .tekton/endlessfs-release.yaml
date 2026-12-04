@@ -28,6 +28,7 @@ spec:
     # text: Tekton pastes $(params...) into a script before the shell parses
     # it, so a crafted tag name could run shell.
     - pipelineTaskName: verify
+      serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
         env:
@@ -43,6 +44,7 @@ spec:
               cpu: "12"
               memory: 24Gi
     - pipelineTaskName: build
+      serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
         env:
@@ -85,7 +87,7 @@ spec:
         type: string
     workspaces:
       - name: artifacts
-      - name: nix-cache-export
+      - name: cache-handoff
       - name: basic-auth
       - name: ghcr-docker-config
     tasks:
@@ -103,8 +105,8 @@ spec:
         workspaces:
           - name: basic-auth
             workspace: basic-auth
-          - name: nix-cache-export
-            workspace: nix-cache-export
+          - name: cache-handoff
+            workspace: cache-handoff
         params:
           - name: URL
             value: $(params.repo_url)
@@ -118,6 +120,8 @@ spec:
               nix run .#test-migration -- "$RELEASE_TAG"
               nix run .#security-freshness
               nix flake check --print-build-logs --max-jobs 6 --cores 2
+          - name: CACHE_HANDOFF
+            value: "true"
 
       # Builds the release assets and image beside verify in clone mode
       # (pod-local executable emptyDir; basic-auth mounted only in nix-v1's
@@ -139,8 +143,8 @@ spec:
             workspace: basic-auth
           - name: artifacts
             workspace: artifacts
-          - name: nix-cache-export
-            workspace: nix-cache-export
+          - name: cache-handoff
+            workspace: cache-handoff
         params:
           - name: URL
             value: $(params.repo_url)
@@ -152,6 +156,8 @@ spec:
             value: nix run .#release-assets
           - name: IMAGE
             value: .#container
+          - name: CACHE_HANDOFF
+            value: "true"
 
       - name: publish-image
         runAfter: [verify, build]
@@ -418,8 +424,8 @@ spec:
             - name: namespace
               value: tekton-pipelines
         workspaces:
-          - name: nix-cache-export
-            workspace: nix-cache-export
+          - name: cache-handoff
+            workspace: cache-handoff
   workspaces:
     # Release assets and the image archive, handed from build to the publish
     # Tasks without source or store.
@@ -431,16 +437,11 @@ spec:
           resources:
             requests:
               storage: 5Gi
-    # Store paths the Nix cache lacks, written by verify and build for
-    # publish-cache.
-    - name: nix-cache-export
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 20Gi
+    # Garage ci-handoff credentials for handing Nix cache exports from verify
+    # and build to publish-cache without a PVC.
+    - name: cache-handoff
+      secret:
+        secretName: ci-handoff
     - name: basic-auth
       secret:
         secretName: "{{ git_auth_secret }}"

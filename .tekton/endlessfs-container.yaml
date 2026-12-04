@@ -25,6 +25,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
     - pipelineTaskName: build
+      serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
       stepSpecs:
@@ -41,6 +42,7 @@ spec:
     # LibRaw, libwebp, libtiff and lcms2) reaches the Nix cache; pull-request
     # checks build .#release and would otherwise compile them from source.
     - pipelineTaskName: release-cache
+      serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
       stepSpecs:
@@ -82,7 +84,7 @@ spec:
         type: string
     workspaces:
       - name: artifacts
-      - name: nix-cache-export
+      - name: cache-handoff
       - name: basic-auth
       - name: ghcr-docker-config
     tasks:
@@ -105,8 +107,8 @@ spec:
             workspace: basic-auth
           - name: artifacts
             workspace: artifacts
-          - name: nix-cache-export
-            workspace: nix-cache-export
+          - name: cache-handoff
+            workspace: cache-handoff
         params:
           - name: URL
             value: $(params.repo_url)
@@ -117,6 +119,8 @@ spec:
               nix run .#security-freshness
           - name: IMAGE
             value: .#container
+          - name: CACHE_HANDOFF
+            value: "true"
 
       - name: release-cache
         taskRef:
@@ -132,8 +136,8 @@ spec:
         workspaces:
           - name: basic-auth
             workspace: basic-auth
-          - name: nix-cache-export
-            workspace: nix-cache-export
+          - name: cache-handoff
+            workspace: cache-handoff
         params:
           - name: URL
             value: $(params.repo_url)
@@ -141,6 +145,8 @@ spec:
             value: $(params.revision)
           - name: SCRIPT
             value: nix build .#release --no-link --print-build-logs
+          - name: CACHE_HANDOFF
+            value: "true"
 
       - name: publish
         runAfter: [build]
@@ -171,7 +177,7 @@ spec:
             value: |
               sha-$(params.revision)
               edge
-    # Push runs publish what build exported to the shared Nix cache.
+    # Push runs publish what build and release-cache exported to the shared Nix cache.
     finally:
       - name: publish-cache
         taskRef:
@@ -184,8 +190,8 @@ spec:
             - name: namespace
               value: tekton-pipelines
         workspaces:
-          - name: nix-cache-export
-            workspace: nix-cache-export
+          - name: cache-handoff
+            workspace: cache-handoff
   workspaces:
     # The image archive, handed from build to publish without source or store.
     - name: artifacts
@@ -196,15 +202,11 @@ spec:
           resources:
             requests:
               storage: 5Gi
-    # Store paths the Nix cache lacks, written by build for publish-cache.
-    - name: nix-cache-export
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: local-nvme
-          resources:
-            requests:
-              storage: 10Gi
+    # Garage ci-handoff credentials for handing Nix cache exports from build
+    # and release-cache to publish-cache without a PVC.
+    - name: cache-handoff
+      secret:
+        secretName: ci-handoff
     - name: basic-auth
       secret:
         secretName: "{{ git_auth_secret }}"

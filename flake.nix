@@ -270,16 +270,25 @@
           # step), and holds no publishing credential workspace.
           for task in $(yq -r '.spec.pipelineSpec.tasks[] | select(.taskRef.params[] | select(.name == "name" and .value == "nix-v1")) | .name' "$pipeline"); do
             yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .podTemplate.hostUsers == false" "$pipeline" >/dev/null
-            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [.workspaces[].name] - [\"basic-auth\", \"artifacts\", \"nix-cache-export\"] | length == 0" "$pipeline" >/dev/null
+            yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [.workspaces[].name] - [\"basic-auth\", \"artifacts\", \"cache-handoff\"] | length == 0" "$pipeline" >/dev/null
             yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .workspaces[] | select(.name == \"basic-auth\") | .workspace == \"basic-auth\"" "$pipeline" >/dev/null
             yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"URL\") | .value == \"\$(params.repo_url)\"" "$pipeline" >/dev/null
             yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"REVISION\") | .value == \"\$(params.revision)\"" "$pipeline" >/dev/null
           done
+          # No active pipeline binds a per-run nix-cache-export PVC; push runs
+          # hand Nix cache exports through the Garage ci-handoff bucket.
+          yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export")] | length == 0' "$pipeline" >/dev/null
           # Only publish-cache, under the nix-cache-publisher account, writes
           # the shared Nix cache (main pushes and releases; endlessfs-ci never).
           if [ "$pipeline" != .tekton/endlessfs-ci.yaml ]; then
             yq -e '.spec.pipelineSpec.finally[] | select(.name == "publish-cache") | .taskRef.params[] | select(.name == "name") | .value == "nix-cache-publish-v1"' "$pipeline" >/dev/null
+            yq -e '.spec.pipelineSpec.finally[] | select(.name == "publish-cache") | .workspaces[] | select(.name == "cache-handoff") | .workspace == "cache-handoff"' "$pipeline" >/dev/null
+            yq -e '.spec.workspaces[] | select(.name == "cache-handoff") | .secret.secretName == "ci-handoff"' "$pipeline" >/dev/null
             yq -e '.spec.taskRunSpecs[] | select(.pipelineTaskName == "publish-cache") | .serviceAccountName == "nix-cache-publisher"' "$pipeline" >/dev/null
+            for task in $(yq -r '.spec.pipelineSpec.tasks[] | select(.taskRef.params[] | select(.name == "name" and .value == "nix-v1")) | .name' "$pipeline"); do
+              yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .serviceAccountName == \"ci-handoff\"" "$pipeline" >/dev/null
+              yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"CACHE_HANDOFF\") | .value == \"true\"" "$pipeline" >/dev/null
+            done
           fi
           # The registry credential reaches only oci-publish-v1.
           yq -e '[.spec.pipelineSpec.tasks[] | select(.workspaces[]? | .workspace == "ghcr-docker-config") | .taskRef.params[] | select(.name == "name") | .value] | all_c(. == "oci-publish-v1")' "$pipeline" >/dev/null
@@ -307,8 +316,8 @@
         # Pull-request, comment and merge-queue runs build code not yet on main,
         # so endlessfs-ci never publishes to the shared Nix cache.
         yq -e '[((.spec.pipelineSpec.tasks // [])[], (.spec.pipelineSpec.finally // [])[]) | select(.name == "publish-cache" or ((.taskRef.params // []) | any_c(.name == "name" and (.value | test("^nix-cache-publish")))))] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
-        yq -e '[(.spec.taskRunSpecs // [])[] | select(.serviceAccountName == "nix-cache-publisher")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
-        yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '[(.spec.taskRunSpecs // [])[] | select(.serviceAccountName == "nix-cache-publisher" or .serviceAccountName == "ci-handoff")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export" or .name == "cache-handoff")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
 
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[push]"' .tekton/endlessfs-container.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[main]"' .tekton/endlessfs-container.yaml >/dev/null

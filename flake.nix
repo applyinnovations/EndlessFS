@@ -284,6 +284,12 @@
               yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"CACHE_HANDOFF\") | .value == \"true\"" "$pipeline" >/dev/null
             done
           fi
+          # Cluster VAP tekton-taskruns-use-central-tasks forbids podTemplate
+          # env, hostAliases, dnsConfig, and dnsPolicy on any TaskRun using a
+          # special CI ServiceAccount (anything other than default or
+          # tekton-build-sa, such as ci-handoff or nix-cache-publisher).
+          yq -e '(.spec.taskRunTemplate.podTemplate // {}) | (has("env") or has("hostAliases") or has("dnsConfig") or has("dnsPolicy")) | not' "$pipeline" >/dev/null
+          yq -e '[(.spec.taskRunSpecs // [])[] | select(has("serviceAccountName") and .serviceAccountName != "default" and .serviceAccountName != "tekton-build-sa") | select((.podTemplate // {}) | (has("env") or has("hostAliases") or has("dnsConfig") or has("dnsPolicy")))] | length == 0' "$pipeline" >/dev/null
           # The registry credential reaches only oci-publish-v1.
           yq -e '[.spec.pipelineSpec.tasks[] | select(.workspaces[]? | .workspace == "ghcr-docker-config") | .taskRef.params[] | select(.name == "name") | .value] | all_c(. == "oci-publish-v1")' "$pipeline" >/dev/null
           if rg -ni 'gke|drive\.endlessfs\.com|namespace-macos-fastlane|runs-on:[[:space:]]*macos' "$pipeline"; then
@@ -334,8 +340,17 @@
         printf '%s\n' "$release_assets_script" | rg -Fx 'nix run .#release-assets' >/dev/null
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build-release-assets") | .params[] | select(.name == "STAGE_NAME") | .value == "release-assets"' .tekton/endlessfs-release.yaml >/dev/null
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build-release-assets") | .workspaces[] | select(.name == "staging-registry") | .workspace == "staging-registry"' .tekton/endlessfs-release.yaml >/dev/null
+        # Release tasks run as ci-handoff (so podTemplate.env is forbidden by
+        # tekton-taskruns-use-central-tasks). Each fetches only the pushed tag
+        # ref via nix-v1's validated ADDITIONAL_REFSPECS and derives
+        # RELEASE_TAG from `git tag --points-at HEAD` without substituting the
+        # tag into SCRIPT text.
+        # shellcheck disable=SC2016
         for task in verify build build-release-assets; do
-          yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .podTemplate.env[] | select(.name == \"RELEASE_TAG\") | .value == \"{{ git_tag }}\"" .tekton/endlessfs-release.yaml >/dev/null
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"ADDITIONAL_REFSPECS\") | .value == \"+refs/tags/\$(params.release_tag):refs/tags/\$(params.release_tag)\"" .tekton/endlessfs-release.yaml >/dev/null
+          task_script="$(yq -r ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"SCRIPT\") | .value" .tekton/endlessfs-release.yaml)"
+          printf '%s\n' "$task_script" | rg -Fx "RELEASE_TAG=\"\$(git -c safe.directory='*' tag --points-at HEAD)\"" >/dev/null
+          printf '%s\n' "$task_script" | rg -Fx 'export RELEASE_TAG' >/dev/null
         done
         # Tekton and PaC paste $(params...), $(tasks...) and {{ ... }} into
         # script text before the shell parses it, so a crafted tag or branch

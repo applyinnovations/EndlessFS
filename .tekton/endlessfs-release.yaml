@@ -22,16 +22,16 @@ spec:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
-    # The tag reaches the release steps only as RELEASE_TAG, never as script
-    # text: Tekton pastes $(params...) into a script before the shell parses
-    # it, so a crafted tag name could run shell.
+    # TaskRuns running as ci-handoff must not set podTemplate.env (forbidden by
+    # tekton-taskruns-use-central-tasks). Instead, each nix-v1 task fetches only
+    # the pushed release tag via ADDITIONAL_REFSPECS (validated by the central
+    # git-clone StepAction) and derives RELEASE_TAG from `git tag --points-at
+    # HEAD`, so the tag still never enters SCRIPT text via Tekton/PaC
+    # substitution.
     - pipelineTaskName: verify
       serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
-        env:
-          - name: RELEASE_TAG
-            value: "{{ git_tag }}"
       stepSpecs:
         - name: run
           computeResources:
@@ -45,9 +45,6 @@ spec:
       serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
-        env:
-          - name: RELEASE_TAG
-            value: "{{ git_tag }}"
       stepSpecs:
         - name: run
           computeResources:
@@ -61,9 +58,6 @@ spec:
       serviceAccountName: ci-handoff
       podTemplate:
         hostUsers: false
-        env:
-          - name: RELEASE_TAG
-            value: "{{ git_tag }}"
       stepSpecs:
         - name: run
           computeResources:
@@ -128,8 +122,12 @@ spec:
             value: $(params.revision)
           - name: DEPTH
             value: "0"
+          - name: ADDITIONAL_REFSPECS
+            value: +refs/tags/$(params.release_tag):refs/tags/$(params.release_tag)
           - name: SCRIPT
             value: |
+              RELEASE_TAG="$(git -c safe.directory='*' tag --points-at HEAD)"
+              export RELEASE_TAG
               nix run .#release-check-tag
               nix run .#test-migration -- "$RELEASE_TAG"
               nix run .#security-freshness
@@ -168,8 +166,13 @@ spec:
             value: $(params.revision)
           - name: DEPTH
             value: "0"
+          - name: ADDITIONAL_REFSPECS
+            value: +refs/tags/$(params.release_tag):refs/tags/$(params.release_tag)
           - name: SCRIPT
-            value: nix run .#release-check-tag
+            value: |
+              RELEASE_TAG="$(git -c safe.directory='*' tag --points-at HEAD)"
+              export RELEASE_TAG
+              nix run .#release-check-tag
           - name: IMAGE
             value: .#container
           - name: STAGE_NAME
@@ -206,8 +209,13 @@ spec:
             value: $(params.revision)
           - name: DEPTH
             value: "0"
+          - name: ADDITIONAL_REFSPECS
+            value: +refs/tags/$(params.release_tag):refs/tags/$(params.release_tag)
           - name: SCRIPT
-            value: nix run .#release-assets
+            value: |
+              RELEASE_TAG="$(git -c safe.directory='*' tag --points-at HEAD)"
+              export RELEASE_TAG
+              nix run .#release-assets
           - name: STAGE_NAME
             value: release-assets
           - name: CACHE_HANDOFF

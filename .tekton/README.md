@@ -7,7 +7,7 @@ GKE cluster that hosts `drive.endlessfs.com`.
 | File | Trigger | Purpose |
 | --- | --- | --- |
 | `endlessfs-ci.yaml` | pull request to `main` or `gh-readonly-queue/main/*` push | Nix checks, browser tests and advisory freshness, in parallel |
-| `endlessfs-container.yaml` | `main` push | Publish immutable commit and `edge` OCI tags |
+| `endlessfs-container.yaml` | `main` push, or a `ci/endlessfs-container/<ISSUE>/<sha>` rerun branch on `main`'s head | Publish immutable commit and `edge` OCI tags |
 | `endlessfs-release.yaml` | `vMAJOR.MINOR.PATCH` tag push | Re-verify, publish release OCI tags, create the GitHub release, and upload every Nix release artifact |
 | `endlessfs-darwin-smoke.disabled.yaml` | none | Deprecated, inert record for the retired Darwin smoke job |
 
@@ -44,6 +44,17 @@ Only code on `main` reaches the shared Nix cache: `endlessfs-container.yaml`
 that is not on `main` yet. The pipeline policy check requires this, and the
 xlab admission policy `tekton-nix-cache-publish-trusted-events` denies cache
 publishing from merge-queue branches.
+
+## Rerunning `endlessfs-container`
+
+To rerun a failed `endlessfs-container-` check on `main`, push branch
+`ci/endlessfs-container/<ISSUE>/<sha>` pointing at `<sha>` (deployments
+`clusters/xlab/manifests/tekton/README.md`, "Re-run a check on the default
+branch"). Its first task,
+`guard` (`require-default-branch-head-v1`), fails the run unless `<sha>` is
+`main`'s head, and every other task waits for it, so a `ci/` branch never
+publishes a commit that is not on `main`. `publish-cache` runs only for
+`main`. The pipeline policy checks all three.
 
 ## Authentication boundary
 

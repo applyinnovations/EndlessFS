@@ -7,13 +7,14 @@ GKE cluster that hosts `drive.endlessfs.com`.
 | File | Trigger | Purpose |
 | --- | --- | --- |
 | `endlessfs-ci.yaml` | pull request to `main` or `gh-readonly-queue/main/*` push | Nix checks, browser tests and advisory freshness, in parallel |
-| `endlessfs-container.yaml` | `main` push | Publish immutable commit and `edge` OCI tags |
+| `endlessfs-container.yaml` | `main` push, or a `ci/endlessfs-container/<ISSUE>/<sha>` rerun branch on `main`'s head | Publish immutable commit and `edge` OCI tags |
 | `endlessfs-release.yaml` | `vMAJOR.MINOR.PATCH` tag push | Re-verify, publish release OCI tags, create the GitHub release, and upload every Nix release artifact |
 | `endlessfs-darwin-smoke.disabled.yaml` | none | Deprecated, inert record for the retired Darwin smoke job |
 
 All active runs run in xlab's `tekton-buildkit` namespace on the standard v1
 Tasks only: `nix-v1` (every Nix job, in clone mode), `oci-publish-v1` (the only
-registry credential) and `nix-cache-publish-v1` (the only Nix cache pusher).
+registry credential), `nix-cache-publish-v1` (the only Nix cache pusher) and
+`require-default-branch-head-v1` (the `ci/` rerun branch guard).
 Each `nix-v1` pod clones the exact commit into its own pod-local executable
 `emptyDir` (with `basic-auth` mounted only in `nix-v1`'s central clone step,
 never in the step that runs repository code), has its own Nix store and
@@ -44,6 +45,22 @@ Only code on `main` reaches the shared Nix cache: `endlessfs-container.yaml`
 that is not on `main` yet. The pipeline policy check requires this, and the
 xlab admission policy `tekton-nix-cache-publish-trusted-events` denies cache
 publishing from merge-queue branches.
+
+## Rerunning `endlessfs-container`
+
+To rerun a failed `endlessfs-container-` check on `main`, push branch
+`ci/endlessfs-container/<ISSUE>/<sha>` pointing at `<sha>` (deployments
+`clusters/xlab/manifests/tekton/README.md`, "Re-run a check on the default
+branch"). Its first task,
+`guard` (`require-default-branch-head-v1`), fails the run unless `<sha>` is
+`main`'s head, and every other task waits for it, so a `ci/` branch never
+publishes a commit that is not on `main`. Because
+`tekton-nix-cache-publish-trusted-events` denies `ci-handoff` and
+`nix-cache-publisher` pods on `ci/` branches, `build`, `release-cache`,
+`publish` and `publish-cache` run only for `main`; a `ci/` rerun runs
+`build-rerun` and `publish-rerun` as `tekton-build-sa` without `CACHE_HANDOFF`
+or the `cache-handoff` workspace. The pipeline policy checks all of these
+boundaries.
 
 ## Authentication boundary
 

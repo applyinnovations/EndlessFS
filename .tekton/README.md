@@ -21,13 +21,15 @@ scratch, builds every derivation with `sandbox = true` and no fallback, is
 privileged only inside a pod user namespace
 (`taskRunSpecs[].podTemplate.hostUsers: false`, enforced by admission) and
 holds no publishing credentials. Stores come from xlab's shared Nix cache; push
-runs (`main`, tags) export the paths it lacks to a per-run `nix-cache-export`
-volume, and `publish-cache` in `finally`, running as `nix-cache-publisher`,
-pushes them. `endlessfs-ci.yaml` binds no PVCs or node selector at all so every
-pod schedules on whichever worker has room. `endlessfs-container.yaml` and
-`endlessfs-release.yaml` bind only per-run `local-nvme` (hostpath) transfer
-volumes (`artifacts` and `nix-cache-export`, never executable checkouts and
-never Longhorn) and select `storage.xlab.now/fast-local=true`.
+runs (`main`, tags) upload the paths it lacks to the Garage `ci-handoff` bucket
+(`CACHE_HANDOFF: "true"`, `serviceAccountName: ci-handoff`, Secret
+`ci-handoff`), and `publish-cache` in `finally`, running as
+`nix-cache-publisher`, downloads and pushes them without a `nix-cache-export`
+PVC. `endlessfs-ci.yaml` binds no PVCs or node selector at all so every pod
+schedules on whichever worker has room. `endlessfs-container.yaml` and
+`endlessfs-release.yaml` bind only a per-run `local-nvme` (hostpath) `artifacts`
+transfer volume (never executable checkouts, never `nix-cache-export`, and never
+Longhorn) and select `storage.xlab.now/fast-local=true`.
 
 Pull-request and merge-queue CI runs `nix-v1` Tasks directly in clone mode: `checks` (`nix flake check`: every static check plus the plain and
 race Go test runs; 6 CPU/12 GiB, bursting to 12 CPU/24 GiB), `e2e`
@@ -39,7 +41,7 @@ local fast subset of `checks` and is not run again in CI.
 
 Only code on `main` reaches the shared Nix cache: `endlessfs-container.yaml`
 (push to `main`) and `endlessfs-release.yaml` (version tags) publish it.
-`endlessfs-ci.yaml` binds no `nix-cache-export` volume and has no
+`endlessfs-ci.yaml` binds no `cache-handoff` workspace and has no
 `publish-cache` Task, because its pull-request and merge-queue runs build code
 that is not on `main` yet. The pipeline policy check requires this, and the
 xlab admission policy `tekton-nix-cache-publish-trusted-events` denies cache

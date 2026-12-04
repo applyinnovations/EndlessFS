@@ -64,11 +64,18 @@ in post-build/pre-release transfer steps) with zero PVCs:
   (`STAGE_NAME=endlessfs`); `build-release-assets` runs `nix run .#release-assets`,
   packing the pure-data `.#release` files into a minimal single-layer Docker
   archive that `nix-v1` stages by digest (`STAGE_NAME=release-assets`). All
-  three get the tag only as the `RELEASE_TAG` environment variable and check it
+  three run as `ci-handoff`, so cluster admission
+  (`tekton-taskruns-use-central-tasks`) forbids `podTemplate.env` on their
+  TaskRuns. Instead, each fetches only the pushed tag ref via `nix-v1`'s
+  `ADDITIONAL_REFSPECS` (`+refs/tags/$(params.release_tag):refs/tags/$(params.release_tag)`,
+  validated by the central `git-clone` StepAction with `--no-tags`), derives
+  and exports `RELEASE_TAG` from `git tag --points-at HEAD`, and validates it
   first (`nix run .#release-check-tag`): Tekton pastes `$(params...)` into
   script text before the shell parses it, so a crafted tag could otherwise run
   shell. The pipeline policy rejects `$(params...)`, `$(tasks...)`,
-  `$(context...)` and `{{ ... }}` in any `SCRIPT`. After `verify` and `build`
+  `$(context...)` and `{{ ... }}` in any `SCRIPT`, and enforces the
+  `tekton-taskruns-use-central-tasks` `podTemplate` restriction on special CI
+  ServiceAccounts. After `verify` and `build`
   pass, `publish-image` (`oci-publish-v1`) copies `SOURCE_IMAGE` to GHCR for the
   commit SHA, `vX.Y.Z` and `latest` tags; then `github-release` creates the
   release with generated notes (or, on a rerun, replaces its assets). That

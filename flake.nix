@@ -245,7 +245,7 @@
           # Only the standard xlab v1 Tasks: no shared store, mirror or layer
           # cache volumes, and no legacy Task that mixes credentials and source.
           unexpected_tasks="$(yq -r '((.spec.pipelineSpec.tasks // []) + (.spec.pipelineSpec.finally // []))[] | select(has("taskRef")) | .taskRef.params[] | select(.name == "name") | .value' "$pipeline" \
-            | rg -vx 'nix-v1|oci-publish-v1|nix-cache-publish-v1' || true)"
+            | rg -vx 'nix-v1|oci-publish-v1|nix-cache-publish-v1|require-default-branch-head-v1' || true)"
           if [ -n "$unexpected_tasks" ]; then
             echo "$pipeline must use only the standard v1 Tasks, not: $unexpected_tasks" >&2
             exit 1
@@ -280,8 +280,18 @@
             yq -e '.spec.workspaces[] | select(.name == "cache-handoff") | .secret.secretName == "ci-handoff"' "$pipeline" >/dev/null
             yq -e '.spec.taskRunSpecs[] | select(.pipelineTaskName == "publish-cache") | .serviceAccountName == "nix-cache-publisher"' "$pipeline" >/dev/null
             for task in $(yq -r '.spec.pipelineSpec.tasks[] | select(.taskRef.params[] | select(.name == "name" and .value == "nix-v1")) | .name' "$pipeline"); do
-              yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .serviceAccountName == \"ci-handoff\"" "$pipeline" >/dev/null
-              yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"CACHE_HANDOFF\") | .value == \"true\"" "$pipeline" >/dev/null
+              case "$pipeline:$task" in
+                .tekton/endlessfs-container.yaml:*-rerun)
+                  yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | (has(\"serviceAccountName\") | not)" "$pipeline" >/dev/null
+                  yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [(.params // [])[] | select(.name == \"CACHE_HANDOFF\")] | length == 0" "$pipeline" >/dev/null
+                  yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | [(.workspaces // [])[] | select(.name == \"cache-handoff\")] | length == 0" "$pipeline" >/dev/null
+                  ;;
+                *)
+                  yq -e ".spec.taskRunSpecs[] | select(.pipelineTaskName == \"$task\") | .serviceAccountName == \"ci-handoff\"" "$pipeline" >/dev/null
+                  yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"CACHE_HANDOFF\") | .value == \"true\"" "$pipeline" >/dev/null
+                  yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .workspaces[] | select(.name == \"cache-handoff\") | .workspace == \"cache-handoff\"" "$pipeline" >/dev/null
+                  ;;
+              esac
             done
           fi
           # Cluster VAP tekton-taskruns-use-central-tasks forbids podTemplate
@@ -319,8 +329,46 @@
         yq -e '[(.spec.taskRunSpecs // [])[] | select(.serviceAccountName == "nix-cache-publisher" or .serviceAccountName == "ci-handoff")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export" or .name == "cache-handoff" or .name == "staging-registry")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
 
-        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[push]"' .tekton/endlessfs-container.yaml >/dev/null
-        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[main]"' .tekton/endlessfs-container.yaml >/dev/null
+        # endlessfs-container runs on main pushes and on ci/ rerun branches; a
+        # ci/ branch may point at any commit, so the guard (main's head only)
+        # runs first, it is the only task that waits for nothing, and cache
+        # handoff / publishing run only for main (ci/ reruns use build-rerun
+        # and publish-rerun as tekton-build-sa without ci-handoff).
+        yq -e '.metadata.annotations | has("pipelinesascode.tekton.dev/on-event") == false and has("pipelinesascode.tekton.dev/on-target-branch") == false' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-cel-expression" | contains("event == \"push\" && (target_branch == \"main\" ||")' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-cel-expression" | contains("target_branch.matches(\"^ci/endlessfs-container/[A-Z][A-Z0-9]*-[0-9]+/[0-9a-f]{40}$\") &&")' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-cel-expression" | contains("target_branch.endsWith(\"/\" + body.after)")' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "guard") | (.taskRef.params[] | select(.name == "name") | .value == "require-default-branch-head-v1")' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "guard") | .params[] | select(.name == "BRANCH") | .value == "main"' .tekton/endlessfs-container.yaml >/dev/null
+        # Tekton, not the shell, expands $(params...) here.
+        # shellcheck disable=SC2016
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "guard") | .params[] | select(.name == "REVISION") | .value == "$(params.revision)"' .tekton/endlessfs-container.yaml >/dev/null
+        # Tekton, not the shell, expands $(params...) here.
+        # shellcheck disable=SC2016
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "guard") | .params[] | select(.name == "URL") | .value == "$(params.repo_url)"' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "guard") | (.workspaces // []) | length == 0' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '[.spec.pipelineSpec.tasks[] | select((.runAfter // []) | length == 0) | .name] | join(",") == "guard"' .tekton/endlessfs-container.yaml >/dev/null
+        for task in build build-rerun release-cache; do
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .runAfter[] | select(. == \"guard\")" .tekton/endlessfs-container.yaml >/dev/null
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"REVISION\") | .value == \"\$(params.revision)\"" .tekton/endlessfs-container.yaml >/dev/null
+        done
+        for task in build build-rerun; do
+          container_script="$(yq -r ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"SCRIPT\") | .value" .tekton/endlessfs-container.yaml)"
+          printf '%s\n' "$container_script" | rg -Fx 'nix run .#security-freshness' >/dev/null
+        done
+        for task in build release-cache publish; do
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .when | map(.input + \" \" + .operator + \" \" + (.values | join(\",\"))) | join(\";\") == \"{{ target_branch }} in main\"" .tekton/endlessfs-container.yaml >/dev/null
+        done
+        for task in build-rerun publish-rerun; do
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .when | map(.input + \" \" + .operator + \" \" + (.values | join(\",\"))) | join(\";\") == \"{{ target_branch }} notin main\"" .tekton/endlessfs-container.yaml >/dev/null
+        done
+        yq -e '.spec.pipelineSpec.finally[] | select(.name == "publish-cache") | .when | map(.input + " " + .operator + " " + (.values | join(","))) | join(";") == "{{ target_branch }} in main"' .tekton/endlessfs-container.yaml >/dev/null
+        # Every task in endlessfs-container that runs as ci-handoff or
+        # nix-cache-publisher must be gated to target_branch in main so ci/
+        # branch reruns are not denied by tekton-nix-cache-publish-trusted-events.
+        for task in $(yq -r '.spec.taskRunSpecs[] | select(.serviceAccountName == "ci-handoff" or .serviceAccountName == "nix-cache-publisher") | .pipelineTaskName' .tekton/endlessfs-container.yaml); do
+          yq -e "((.spec.pipelineSpec.tasks // []) + (.spec.pipelineSpec.finally // []))[] | select(.name == \"$task\") | .when | map(.input + \" \" + .operator + \" \" + (.values | join(\",\"))) | join(\";\") == \"{{ target_branch }} in main\"" .tekton/endlessfs-container.yaml >/dev/null
+        done
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[push]"' .tekton/endlessfs-release.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[refs/tags/v*.*.*]"' .tekton/endlessfs-release.yaml >/dev/null
         yq -e '.spec.params[] | select(.name == "release_tag") | .value == "{{ git_tag }}"' .tekton/endlessfs-release.yaml >/dev/null
@@ -367,14 +415,15 @@
         # (and, for releases, verification) succeeded.
         check_image_publish() {
           pipeline="$1"
-          task="$2"
-          tags="$3"
-          shift 3
-          yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build") | .params[] | select(.name == "IMAGE") | .value == ".#container"' "$pipeline" >/dev/null
-          yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build") | .params[] | select(.name == "STAGE_NAME") | .value == "endlessfs"' "$pipeline" >/dev/null
-          yq -e '.spec.pipelineSpec.tasks[] | select(.name == "build") | .workspaces[] | select(.name == "staging-registry") | .workspace == "staging-registry"' "$pipeline" >/dev/null
+          build_task="$2"
+          task="$3"
+          tags="$4"
+          shift 4
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$build_task\") | .params[] | select(.name == \"IMAGE\") | .value == \".#container\"" "$pipeline" >/dev/null
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$build_task\") | .params[] | select(.name == \"STAGE_NAME\") | .value == \"endlessfs\"" "$pipeline" >/dev/null
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$build_task\") | .workspaces[] | select(.name == \"staging-registry\") | .workspace == \"staging-registry\"" "$pipeline" >/dev/null
           yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | (.params[] | select(.name == \"IMAGE\") | .value == \"ghcr.io/applyinnovations/endlessfs\")" "$pipeline" >/dev/null
-          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | (.params[] | select(.name == \"SOURCE_IMAGE\") | .value == \"\$(tasks.build.results.STAGED_IMAGE)\")" "$pipeline" >/dev/null
+          yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | (.params[] | select(.name == \"SOURCE_IMAGE\") | .value == \"\$(tasks.''${build_task}.results.STAGED_IMAGE)\")" "$pipeline" >/dev/null
           yq -e ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .workspaces[] | select(.name == \"staging-registry\") | .workspace == \"staging-registry\"" "$pipeline" >/dev/null
           actual_tags="$(yq -r ".spec.pipelineSpec.tasks[] | select(.name == \"$task\") | .params[] | select(.name == \"EXTRA_TAGS\") | .value" "$pipeline" | sed '/^$/d')"
           if [ "$actual_tags" != "$tags" ]; then
@@ -387,9 +436,13 @@
         }
         # Tekton, not the shell, expands these tag expressions.
         # shellcheck disable=SC2016
-        check_image_publish .tekton/endlessfs-container.yaml publish "$(printf '%s\n' 'sha-$(params.revision)' edge)" build
+        check_image_publish .tekton/endlessfs-container.yaml build publish "$(printf '%s\n' 'sha-$(params.revision)' edge)" build
         # shellcheck disable=SC2016
-        check_image_publish .tekton/endlessfs-release.yaml publish-image "$(printf '%s\n' '$(params.release_tag)' latest)" build verify
+        check_image_publish .tekton/endlessfs-container.yaml build-rerun publish-rerun "$(printf '%s\n' 'sha-$(params.revision)' edge)" build-rerun
+        # shellcheck disable=SC2016
+        check_image_publish .tekton/endlessfs-release.yaml build publish-image "$(printf '%s\n' '$(params.release_tag)' latest)" build verify
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "publish") | .retries >= 2' .tekton/endlessfs-container.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "publish-rerun") | .retries >= 2' .tekton/endlessfs-container.yaml >/dev/null
         yq -e '.spec.pipelineSpec.tasks[] | select(.name == "publish-image") | .retries >= 2' .tekton/endlessfs-release.yaml >/dev/null
         for pipeline in .tekton/endlessfs-container.yaml .tekton/endlessfs-release.yaml; do
           yq -e '.spec.workspaces[] | select(.name == "ghcr-docker-config") | .secret.secretName == "ghcr-push-credentials"' "$pipeline" >/dev/null

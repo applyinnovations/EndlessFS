@@ -386,7 +386,7 @@ spec:
             # SHA-256 digests, extracts only flat regular files, and checks
             # SHA256SUMS before the release step reads them.
             - name: unpack-assets
-              image: docker.io/library/golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb
+              image: docker.io/library/golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd
               securityContext:
                 runAsNonRoot: true
                 runAsUser: 65532
@@ -645,7 +645,7 @@ spec:
             # the program below, never repository code, and holds only the
             # GitHub App token (never staging-registry).
             - name: release
-              image: docker.io/library/golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb
+              image: docker.io/library/golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd
               securityContext:
                 runAsNonRoot: true
                 runAsUser: 65532

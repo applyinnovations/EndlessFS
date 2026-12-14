@@ -21,10 +21,10 @@
       goFor =
         pkgs:
         pkgs.go_1_26.overrideAttrs (_old: {
-          version = "1.26.11";
+          version = "1.26.12";
           src = pkgs.fetchurl {
-            url = "https://go.dev/dl/go1.26.11.src.tar.gz";
-            hash = "sha256-1EEBsP8n7SpMda1GwXucdDWSCeLrLKfJ32y0/baOGWk=";
+            url = "https://go.dev/dl/go1.26.12.src.tar.gz";
+            hash = "sha256-e6hJwtfQxIXHm+RGcKNpMQbmwWrbNz2NUPkvW9EAPAE=";
           };
         });
       # Disposable compiler artifacts only. No application source or test run
@@ -545,7 +545,7 @@
               inherit version;
               src = goSource;
               subPackages = [ "cmd/endlessfs" ];
-              vendorHash = "sha256-dwHxb3rGQ7mKJngRqv7ZdBS7Nrm8qGi4EYtyuw/D9uk=";
+              vendorHash = "sha256-xcFgriN7QaEMOaklAcHlE1XOV1zmlrg06FncdiL42aw=";
               # Keep the fixed-output name stable while the actual imported
               # dependency closure, including test packages, remains unchanged.
               overrideModAttrs = _final: _previous: {

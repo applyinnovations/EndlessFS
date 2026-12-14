@@ -1,6 +1,6 @@
 {
   "source": "https://vuln.go.dev/vulndb.zip",
-  "sha256": "931855e697c9adf12b79d205c7f7f1f8e1e080f936647757c4ea246546438073",
-  "retrievedAt": "2026-10-10T23:11:15Z",
-  "databaseModified": "2026-10-08T22:31:09Z"
+  "sha256": "84bd745d9daf1275f9edac20ec8641e30d43c7073fe266ea837180d7db755c36",
+  "retrievedAt": "2026-12-14T02:03:14Z",
+  "databaseModified": "2026-12-11T21:51:05Z"
 }

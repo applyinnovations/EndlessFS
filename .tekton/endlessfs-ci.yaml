@@ -82,7 +82,8 @@ spec:
       value: "{{ repo_url }}"
     - name: revision
       value: "{{ revision }}"
-  # checks and security-freshness run in parallel, then e2e; each nix-v1 pod
+  # checks, security-freshness and secret-scan run in parallel, then e2e
+  # after checks; each nix-v1 pod
   # clones in clone mode into its own executable emptyDir (no PVC, basic-auth
   # mounted only in nix-v1's central clone step) and has its own Nix store
   # filled from the shared cache. No nix-cache-export volume and no
@@ -166,6 +167,28 @@ spec:
             value: $(params.revision)
           - name: SCRIPT
             value: nix run .#security-freshness
+
+      # Central gitleaks scan (APP-4586): the central base configuration plus
+      # this repository's .gitleaks.toml allowlist. It runs no repository code
+      # and binds no claim, and it runs beside checks, so it adds nothing to
+      # the critical path. The repository is public, so the clone needs no
+      # credential and the run's token never reaches this pod.
+      - name: secret-scan
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: secret-scan-v1
+            - name: namespace
+              value: tekton-pipelines
+        timeout: 15m
+        params:
+          - name: URL
+            value: "https://github.com/applyinnovations/EndlessFS.git"
+          - name: REVISION
+            value: $(params.revision)
   workspaces:
     - name: basic-auth
       secret:

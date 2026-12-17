@@ -245,7 +245,7 @@
           # Only the standard xlab v1 Tasks: no shared store, mirror or layer
           # cache volumes, and no legacy Task that mixes credentials and source.
           unexpected_tasks="$(yq -r '((.spec.pipelineSpec.tasks // []) + (.spec.pipelineSpec.finally // []))[] | select(has("taskRef")) | .taskRef.params[] | select(.name == "name") | .value' "$pipeline" \
-            | rg -vx 'nix-v1|oci-publish-v1|nix-cache-publish-v1' || true)"
+            | rg -vx 'nix-v1|oci-publish-v1|nix-cache-publish-v1|secret-scan-v1' || true)"
           if [ -n "$unexpected_tasks" ]; then
             echo "$pipeline must use only the standard v1 Tasks, not: $unexpected_tasks" >&2
             exit 1
@@ -318,6 +318,23 @@
         yq -e '[((.spec.pipelineSpec.tasks // [])[], (.spec.pipelineSpec.finally // [])[]) | select(.name == "publish-cache" or ((.taskRef.params // []) | any_c(.name == "name" and (.value | test("^nix-cache-publish")))))] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '[(.spec.taskRunSpecs // [])[] | select(.serviceAccountName == "nix-cache-publisher" or .serviceAccountName == "ci-handoff")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export" or .name == "cache-handoff" or .name == "staging-registry")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
+        # Pull-request and merge-queue CI runs the central gitleaks scan
+        # (tekton-pipelines/secret-scan-v1) beside the checks: on the run's
+        # exact revision, from the public repository with no credential
+        # workspace, and gating nothing so it stays off the critical path.
+        # secret-scan-v1 is used nowhere else.
+        yq -e '[.spec.pipelineSpec.tasks[] | select(.taskRef.params[] | select(.name == "name" and .value == "secret-scan-v1"))] | (length == 1 and .[0].name == "secret-scan")' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "secret-scan") | .taskRef.resolver == "cluster"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "secret-scan") | .taskRef.params[] | select(.name == "namespace") | .value == "tekton-pipelines"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "secret-scan") | .params[] | select(.name == "URL") | .value == "https://github.com/applyinnovations/EndlessFS.git"' .tekton/endlessfs-ci.yaml >/dev/null
+        # Tekton, not the shell, expands this parameter reference.
+        # shellcheck disable=SC2016
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "secret-scan") | .params[] | select(.name == "REVISION") | .value == "$(params.revision)"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "secret-scan") | (has("workspaces") or has("runAfter")) | not' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '[.spec.pipelineSpec.tasks[] | select((.runAfter // []) | any_c(. == "secret-scan"))] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
+        for pipeline in .tekton/endlessfs-container.yaml .tekton/endlessfs-release.yaml; do
+          yq -e '[((.spec.pipelineSpec.tasks // [])[], (.spec.pipelineSpec.finally // [])[]) | select((.taskRef.params // []) | any_c(.name == "name" and .value == "secret-scan-v1"))] | length == 0' "$pipeline" >/dev/null
+        done
 
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[push]"' .tekton/endlessfs-container.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[main]"' .tekton/endlessfs-container.yaml >/dev/null

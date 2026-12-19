@@ -1,0 +1,76 @@
+# Repository allowlist for the central gitleaks secret scan
+# (tekton-pipelines/secret-scan-v1, run by .tekton/endlessfs-ci.yaml).
+#
+# The scan chains this file onto the central base configuration, so it only
+# adds allowlists: every base and gitleaks default rule stays on. Keep each
+# entry scoped to one rule, the files that hold the false positive and, where
+# the value is not generated, the shape of the value. Never allowlist a whole
+# directory of source or a real credential; rotate a leaked secret instead.
+
+[[allowlists]]
+description = "Immutable storage-schema ledger fixtures (testdata/migrations/README.md pins each SHA-256): digests, hashes and object keys from synthetic test corpora"
+# keyDigest, tokenHash, keyHash, sessionTokenHash, logicalKey, stagingKey,
+# destinationKey, targetKey and object-path JSON keys written by the
+# historical schema writers over generated test data. The files are raw
+# exports and may not be edited, so the allowlist is by path.
+targetRules = ["generic-api-key"]
+paths = [
+  '''^internal/portable/testdata/migrations/[^/]+\.json$''',
+]
+
+[[allowlists]]
+description = "Base64-decoded fixture bytes in two ledger fixtures that happen to read as a GitHub refresh token"
+# gitleaks finds this only after decoding base64 twice (decode-depth 2) inside
+# schema-006-v0.3.2-application-complete.json and
+# schema-007-application-complete.json; it is part of a synthetic payload, not
+# a token. Matched by the leading characters only, so this file does not
+# itself contain a token-shaped string.
+targetRules = ["github-refresh-token"]
+condition = "AND"
+paths = [
+  '''^internal/portable/testdata/migrations/schema-006-v0\.3\.2-application-complete\.json$''',
+  '''^internal/portable/testdata/migrations/schema-007-application-complete\.json$''',
+]
+regexTarget = "match"
+regexes = [
+  '''^ghr_fxlavvdEa5RQnVZEItRv''',
+]
+
+[[allowlists]]
+description = "Dummy URL userinfo in URL-redaction tests"
+# http://user:secret@collector (telemetry_test.go) and
+# https://user:password@drive.example (transfers_internal_test.go) check that
+# credentials in a URL are redacted.
+targetRules = ["credential-bearing-url"]
+condition = "AND"
+paths = [
+  '''^internal/config/telemetry_test\.go$''',
+  '''^internal/objectstore/gcs/transfers_internal_test\.go$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^(?:secret|password)$''',
+]
+
+[[allowlists]]
+description = "Readable test idempotency keys, plan tokens and storage-key prefixes"
+# Lowercase kebab- or slash-separated identifiers such as
+# "duplicate-reconcile-apply-001", "valid-boundary-key-001",
+# "legacy-verification-v1", "endlessfs/v1/operations/missing", and the
+# "duplicates/ignore/pair/" key prefix in checkpoint008.go (a storage key
+# namespace, not a credential). Only these files, and only values of that
+# shape: a random-looking value in them is still reported.
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^internal/drive/service_test\.go$''',
+  '''^internal/portable/checkpoint008\.go$''',
+  '''^internal/portable/duplicates_test\.go$''',
+  '''^internal/portable/migration010_internal_test\.go$''',
+  '''^internal/portable/security_recovery_internal_test\.go$''',
+  '''^internal/provider/memory/transfer_state_hardening_test\.go$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^[a-z][a-z0-9]*(?:[-/][a-z0-9]+)+/?$''',
+]

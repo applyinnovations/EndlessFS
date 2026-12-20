@@ -217,6 +217,7 @@
       pipelinePolicyCommand = ''
         active_pipelines="
           .tekton/endlessfs-ci.yaml
+          .tekton/endlessfs-nightly.yaml
           .tekton/endlessfs-container.yaml
           .tekton/endlessfs-release.yaml
         "
@@ -310,21 +311,72 @@
         fi
 
         yq -e '.metadata.generateName == "endlessfs-ci-"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/cancel-in-progress" == "true"' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-cel-expression" | contains("event == \"pull_request\" && target_branch == \"main\"")' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '(.metadata.annotations."pipelinesascode.tekton.dev/on-cel-expression" | contains("event == \"push\"")) and (.metadata.annotations."pipelinesascode.tekton.dev/on-cel-expression" | contains("target_branch.startsWith(\"refs/heads/gh-readonly-queue/main/\")"))' .tekton/endlessfs-ci.yaml >/dev/null
-        yq -e '.metadata.annotations | has("pipelinesascode.tekton.dev/on-event") == false and has("pipelinesascode.tekton.dev/on-target-branch") == false' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.metadata.annotations | has("pipelinesascode.tekton.dev/on-event") == false and has("pipelinesascode.tekton.dev/on-target-branch") == false and has("pipelinesascode.tekton.dev/on-path-change") == false and has("pipelinesascode.tekton.dev/on-path-change-ignore") == false' .tekton/endlessfs-ci.yaml >/dev/null
+        # Required PR pipeline uses lightweight credential-isolated scope
+        # classification to fast-skip docs-only diffs without leaving the
+        # required check pending, and runs fast PR checks only (offloading
+        # full flake check, browser e2e, and online security-freshness to
+        # endlessfs-nightly.yaml). CPU limits are omitted (ci-velocity-policy §2.6).
+        test -x tools/pr-scope/pr-scope.sh || {
+          echo "missing executable PR scope classifier: tools/pr-scope/pr-scope.sh" >&2
+          exit 1
+        }
+        yq -e '[.spec.pipelineSpec.tasks[].name] | (length == 2 and .[0] == "scope" and .[1] == "checks")' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.volumes[] | select(.name == "checkout") | .emptyDir.sizeLimit | length > 0' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '[.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[].name] | (length == 2 and .[0] == "clone" and .[1] == "classify")' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "clone") | .ref.name == "git-clone"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '[.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "clone") | .workspaces[].name] | (length == 1 and .[0] == "basic-auth")' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "clone") | .params[] | select(.name == "depth") | .value == "0"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "clone") | .params[] | select(.name == "objectFilter") | .value == "blob:none"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "clone") | .params[] | select(.name == "additionalRefspecs") | .value == "+refs/heads/main:refs/remotes/origin/ci-base"' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "classify") | (has("workspaces") | not)' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "classify") | .image | test("@sha256:[0-9a-f]{64}$")' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "classify") | ((.securityContext.privileged == false) and (.securityContext.allowPrivilegeEscalation == false) and (.securityContext.runAsNonRoot == true) and (.securityContext.readOnlyRootFilesystem == true))' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "classify") | .securityContext.capabilities.drop | (length == 1 and .[0] == "ALL")' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '[.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "classify") | .volumeMounts[] | select(.name == "checkout" and .readOnly == true)] | length == 1' .tekton/endlessfs-ci.yaml >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "scope") | .taskSpec.steps[] | select(.name == "classify") | .script | contains("tools/pr-scope/pr-scope.sh")' .tekton/endlessfs-ci.yaml >/dev/null
+        # Tekton, not the shell, expands this task result reference.
+        # shellcheck disable=SC2016
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "checks") | .when | (length == 1 and .[0].input == "$(tasks.scope.results.RUN_CHECKS)" and .[0].operator == "in" and (.[0].values | (length == 1 and .[0] == "true")))' .tekton/endlessfs-ci.yaml >/dev/null
+        pr_checks_script="$(yq -r '.spec.pipelineSpec.tasks[] | select(.name == "checks") | .params[] | select(.name == "SCRIPT") | .value' .tekton/endlessfs-ci.yaml)"
+        printf '%s\n' "$pr_checks_script" | rg -Fx 'nix run .#pr-tests -- --max-jobs 6 --cores 2' >/dev/null
+        if printf '%s\n' "$pr_checks_script" | rg -n 'test-e2e|security-freshness|nix flake check'; then
+          echo "PR CI must run fast pr-tests only; full flake check, e2e and security-freshness belong in endlessfs-nightly.yaml" >&2
+          exit 1
+        fi
         # Pull-request, comment and merge-queue runs build code not yet on main,
         # so endlessfs-ci never publishes to the shared Nix cache.
         yq -e '[((.spec.pipelineSpec.tasks // [])[], (.spec.pipelineSpec.finally // [])[]) | select(.name == "publish-cache" or ((.taskRef.params // []) | any_c(.name == "name" and (.value | test("^nix-cache-publish")))))] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '[(.spec.taskRunSpecs // [])[] | select(.serviceAccountName == "nix-cache-publisher" or .serviceAccountName == "ci-handoff")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
         yq -e '[(.spec.workspaces // [])[] | select(.name == "nix-cache-export" or .name == "cache-handoff" or .name == "staging-registry")] | length == 0' .tekton/endlessfs-ci.yaml >/dev/null
 
+        # Nightly pipeline runs full non-short flake checks, browser e2e, and
+        # online security-freshness under ci-nightly PriorityClass on main via
+        # incoming webhook (APP-6722 / APP-6723), with at most 2 concurrent
+        # ci-nightly pods (e2e follows checks).
+        yq -e '.metadata.generateName == "endlessfs-nightly-"' .tekton/endlessfs-nightly.yaml >/dev/null
+        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[incoming]"' .tekton/endlessfs-nightly.yaml >/dev/null
+        yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[main]"' .tekton/endlessfs-nightly.yaml >/dev/null
+        yq -e '.spec.taskRunTemplate.podTemplate.priorityClassName == "ci-nightly"' .tekton/endlessfs-nightly.yaml >/dev/null
+        nightly_checks_script="$(yq -r '.spec.pipelineSpec.tasks[] | select(.name == "checks") | .params[] | select(.name == "SCRIPT") | .value' .tekton/endlessfs-nightly.yaml)"
+        printf '%s\n' "$nightly_checks_script" | rg -Fx 'nix flake check --print-build-logs --max-jobs 6 --cores 2' >/dev/null
+        yq -e '.spec.pipelineSpec.tasks[] | select(.name == "e2e") | .runAfter | (length == 1 and .[0] == "checks")' .tekton/endlessfs-nightly.yaml >/dev/null
+        nightly_e2e_script="$(yq -r '.spec.pipelineSpec.tasks[] | select(.name == "e2e") | .params[] | select(.name == "SCRIPT") | .value' .tekton/endlessfs-nightly.yaml)"
+        printf '%s\n' "$nightly_e2e_script" | rg -Fx 'GOMAXPROCS=8 nix run .#test-e2e' >/dev/null
+        # Drop CPU limits on PR and nightly CI steps (ci-velocity-policy §2.6).
+        for pipeline in .tekton/endlessfs-ci.yaml .tekton/endlessfs-nightly.yaml; do
+          yq -e '[((.spec.taskRunSpecs // [])[].stepSpecs[]?, (.spec.pipelineSpec.tasks // [])[].taskSpec.steps[]?) | select(.computeResources.limits | has("cpu"))] | length == 0' "$pipeline" >/dev/null
+        done
+
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[push]"' .tekton/endlessfs-container.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[main]"' .tekton/endlessfs-container.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-event" == "[push]"' .tekton/endlessfs-release.yaml >/dev/null
         yq -e '.metadata.annotations."pipelinesascode.tekton.dev/on-target-branch" == "[refs/tags/v*.*.*]"' .tekton/endlessfs-release.yaml >/dev/null
         yq -e '.spec.params[] | select(.name == "release_tag") | .value == "{{ git_tag }}"' .tekton/endlessfs-release.yaml >/dev/null
-        for pipeline in $active_pipelines; do
+        for pipeline in .tekton/endlessfs-nightly.yaml .tekton/endlessfs-container.yaml .tekton/endlessfs-release.yaml; do
           advisory_script="$(yq -r '.spec.pipelineSpec.tasks[].params[]? | select(.name == "SCRIPT") | .value' "$pipeline")"
           if ! printf '%s\n' "$advisory_script" | rg -Fx 'nix run .#security-freshness' >/dev/null; then
             echo "$pipeline must run the upstream-advisory freshness check" >&2
@@ -412,8 +464,8 @@
           echo "only the GitHub release Task may read the App token" >&2
           exit 1
         fi
-        if rg -n 'ghcr-docker-config|github-packages|registry-staging|secretKeyRef' .tekton/endlessfs-ci.yaml; then
-          echo "pull-request and merge-queue CI must not receive publishing or staging credentials" >&2
+        if rg -n 'ghcr-docker-config|github-packages|registry-staging|secretKeyRef' .tekton/endlessfs-ci.yaml .tekton/endlessfs-nightly.yaml; then
+          echo "pull-request, merge-queue, and nightly CI must not receive publishing or staging credentials" >&2
           exit 1
         fi
 
@@ -861,6 +913,7 @@
           '';
           goTools = [
             go
+            pkgs.git
             pkgs.libraw
           ];
           qualityTools = goTools ++ [
@@ -1269,6 +1322,23 @@
             go run ./tools/check-source .
           '';
 
+          pr-scope = mkTask "endlessfs-pr-scope" [ pkgs.git ] ''
+            exec sh ./tools/pr-scope/pr-scope.sh "$@"
+          '';
+
+          pr-tests = mkTask "endlessfs-pr-tests" [ ] ''
+            exec nix build --no-link --print-build-logs "$@" \
+              '.#checks.${system}.format' \
+              '.#checks.${system}.lint' \
+              '.#checks.${system}.pipeline-policy' \
+              '.#checks.${system}.repository-policy' \
+              '.#checks.${system}.release-tag-check' \
+              '.#checks.${system}.vulndb' \
+              '.#checks.${system}.test-imports' \
+              '.#checks.${system}.security' \
+              '.#checks.${system}.pr-tests'
+          '';
+
           repository-policy = goTask "endlessfs-repository-policy" ''
             exec go run ./tools/repository-policy "$@"
           '';
@@ -1334,7 +1404,10 @@
               || relative == ".github"
               || relative == ".github/workflows"
               || lib.hasPrefix ".github/workflows/" relative
-              || relative == ".github/dependabot.yml";
+              || relative == ".github/dependabot.yml"
+              || relative == "tools"
+              || relative == "tools/pr-scope"
+              || lib.hasPrefix "tools/pr-scope/" relative;
           };
           policySource = lib.cleanSourceWith {
             src = ./.;
@@ -1417,7 +1490,7 @@
                 cp -R ${self.packages.${system}.default.goModules} source/vendor
                 cd source
                 export GOFLAGS=-mod=vendor
-                ${lib.optionalString (name != "test-imports") (
+                ${lib.optionalString (name != "test-imports" && name != "format") (
                   installDependencyCompileCache self.packages.${system}.dependency-compile-cache "$TMPDIR"
                 )}
                 ${command}
@@ -1431,13 +1504,24 @@
           # derivations, so `nix flake check` runs each exactly once and in
           # parallel. `nix run .#test-migration -- TAG` rebuilds testSuite with
           # the candidate release so the migration tests check its mapping.
-          testSuite = (goCheck "tests" "go test -timeout=30m -count=1 ./..." [ ]).overrideAttrs (_: {
+          testSuite = (goCheck "tests" "go test -timeout=30m -count=1 ./..." [ pkgs.git ]).overrideAttrs (_: {
             ENDLESSFS_MIGRATION_CANDIDATE_RELEASE = "";
           });
-          raceCheck = goCheck "race" ''
-            export CGO_ENABLED=1
-            ${raceTestCommand}
-          '' [ pkgs.stdenv.cc ];
+          prTestSuite =
+            (goCheck "pr-tests" "go test -short -timeout=15m -count=1 ./..." [ pkgs.git ]).overrideAttrs
+              (_: {
+                ENDLESSFS_MIGRATION_CANDIDATE_RELEASE = "";
+              });
+          raceCheck =
+            goCheck "race"
+              ''
+                export CGO_ENABLED=1
+                ${raceTestCommand}
+              ''
+              [
+                pkgs.git
+                pkgs.stdenv.cc
+              ];
           testImportCheck = goCheck "test-imports" ''
             # Resolve actual retained test imports before any expensive test.
             # A host module cache must not hide a missing vendored subpackage.
@@ -1566,6 +1650,7 @@
           pipeline-policy = pipelinePolicyCheck;
 
           tests = testSuite;
+          pr-tests = prTestSuite;
           test-imports = testImportCheck;
           integration = testSuite;
           contract = testSuite;

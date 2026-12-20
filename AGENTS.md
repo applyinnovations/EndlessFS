@@ -102,7 +102,7 @@ Do not delete, skip, relax, or rename a gate simply to turn CI green. A mechanis
 CI confirms an already-verified candidate; it is never the first place the complete gate is run. Before any `git push` that creates or updates a pull request or merge-queue candidate:
 
 1. Freeze the intended source tree, run the relevant focused Nix checks, and run `git diff --check HEAD`.
-2. Run the same mandatory checks used by pull-request CI, in this order:
+2. Run the complete local acceptance gate (covering both the fast pull-request suite and the full nightly/release checks), in this order:
 
    ```text
    nix run .#pr-check
@@ -119,7 +119,8 @@ CI confirms an already-verified candidate; it is never the first place the compl
 Before pushing a release tag, also run the release-specific gate with the exact candidate tag (`nix run .#test-migration -- "$release_tag"`) and require it and `nix flake check --print-build-logs` to pass on the tagged commit.
 
 `security-freshness` is a separate online advisory review, required locally
-before PR/tag push and in PaC PR, merge-queue and publishing jobs. It fetches
+before PR/tag push and in PaC nightly (`endlessfs-nightly-`), main-push
+(`endlessfs-container-`), and release (`endlessfs-release-`) jobs. It fetches
 and validates the official Go vulnerability corpus into a temporary directory,
 scans the candidate with the pinned compiler, and fails closed on retrieval,
 validation or reachable-advisory failure. It never updates retained source
@@ -171,6 +172,9 @@ nix run .#dev-fixture
 nix run .#fmt
 nix run .#fmt-check
 nix run .#lint
+nix run .#pr-check
+nix run .#pr-scope
+nix run .#pr-tests
 nix run .#test
 nix run .#test-unit
 nix run .#test-integration

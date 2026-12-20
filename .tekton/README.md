@@ -6,7 +6,8 @@ GKE cluster that hosts `drive.endlessfs.com`.
 
 | File | Trigger | Purpose |
 | --- | --- | --- |
-| `endlessfs-ci.yaml` | pull request to `main` or `gh-readonly-queue/main/*` push | Nix checks, browser tests and advisory freshness, in parallel |
+| `endlessfs-ci.yaml` | pull request to `main` or `gh-readonly-queue/main/*` push | Docs-only fast-skip (`scope`) + fast PR Nix checks (`nix run .#pr-tests`) |
+| `endlessfs-nightly.yaml` | `incoming` webhook on `main` (23:30 AEST via `deployments` CronJob) | Full non-short `nix flake check`, headless Chromium `test-e2e`, and online `security-freshness` under `ci-nightly` PriorityClass, warming the shared Nix cache |
 | `endlessfs-container.yaml` | `main` push | Publish immutable commit and `edge` OCI tags |
 | `endlessfs-release.yaml` | `vMAJOR.MINOR.PATCH` tag push | Re-verify, publish release OCI tags, create the GitHub release, and upload every Nix release artifact |
 | `endlessfs-darwin-smoke.disabled.yaml` | none | Deprecated, inert record for the retired Darwin smoke job |
@@ -25,25 +26,55 @@ runs (`main`, tags) upload the paths it lacks to the Garage `ci-handoff` bucket
 (`CACHE_HANDOFF: "true"`, `serviceAccountName: ci-handoff`, Secret
 `ci-handoff`), and `publish-cache` in `finally`, running as
 `nix-cache-publisher`, downloads and pushes them without a `nix-cache-export`
-PVC. All three active pipelines (`endlessfs-ci.yaml`, `endlessfs-container.yaml`
-and `endlessfs-release.yaml`) bind zero PVCs and leave `nodeSelector` unset so
-every pod schedules on whichever worker has room.
+PVC. All four active pipelines (`endlessfs-ci.yaml`, `endlessfs-nightly.yaml`,
+`endlessfs-container.yaml`, and `endlessfs-release.yaml`) bind zero PVCs and
+leave `nodeSelector` unset so every pod schedules on whichever worker has room.
 
-Pull-request and merge-queue CI runs `nix-v1` Tasks directly in clone mode: `checks` (`nix flake check`: every static check plus the plain and
-race Go test runs; 6 CPU/12 GiB, bursting to 12 CPU/24 GiB), `e2e`
-(`nix run .#test-e2e`, Chromium; 4 CPU/6 GiB, which schedules beside other CI on sirius, bursting to 16 CPU/16 GiB) and
-`security-freshness` (the online advisory scan). `checks` and
-`security-freshness` run in parallel; `e2e` follows `checks`, because the browser
-tests act against wall-clock deadlines and starved beside the Go test runs. `nix run .#pr-check` is the
-local fast subset of `checks` and is not run again in CI.
+Pull-request and merge-queue CI (`endlessfs-ci.yaml`, required status check
+`tekton-xlab / endlessfs-ci-`) stays within the <= 5m warm PR budget and omits
+CPU limits (`ci-velocity-policy` §2.6):
 
-Only code on `main` reaches the shared Nix cache: `endlessfs-container.yaml`
-(push to `main`) and `endlessfs-release.yaml` (version tags) publish it.
-`endlessfs-ci.yaml` binds no `cache-handoff` workspace and has no
-`publish-cache` Task, because its pull-request and merge-queue runs build code
-that is not on `main` yet. The pipeline policy check requires this, and the
-xlab admission policy `tekton-nix-cache-publish-trusted-events` denies cache
-publishing from merge-queue branches.
+- `scope` clones commit/tree metadata (`depth: "0"`, `objectFilter: blob:none`,
+  `+refs/heads/main:refs/remotes/origin/ci-base`) into a pod-local `emptyDir`
+  with `basic-auth` isolated strictly to the leading central `git-clone`
+  StepAction, then runs `tools/pr-scope/pr-scope.sh` in a credential-free,
+  non-root, read-only step. When every changed path between the unique merge
+  base with `main` and `HEAD` matches `**/*.md` or `docs/**`, `scope` emits
+  `RUN_CHECKS=false` and `checks` is skipped so `tekton-xlab / endlessfs-ci-`
+  still completes green without spawning a `nix-v1` pod. Mixed diffs, code
+  renamed into docs, lookalike paths, and any uncertain/unavailable diff fail
+  safe to `RUN_CHECKS=true`.
+- `checks` (`nix-v1` in clone mode, gated on `RUN_CHECKS == "true"`) runs
+  `nix run .#pr-tests -- --max-jobs 6 --cores 2` (`format`, `lint`,
+  `pipeline-policy`, `repository-policy`, `release-tag-check`, `vulndb`,
+  `test-imports`, offline `security`, and short Go tests
+  `checks.<system>.pr-tests`; 4 CPU / 8 GiB request, 24 GiB memory limit, no
+  CPU limit).
+
+The heavier suites run overnight on `main` in `endlessfs-nightly.yaml`
+(`generateName: endlessfs-nightly-`, `on-event: "[incoming]"`,
+`on-target-branch: "[main]"`, `priorityClassName: ci-nightly`, triggered at
+23:30 AEST by `deployments` `nightly-endlessfs-cron.yaml`):
+
+- `checks` (`nix flake check --print-build-logs --max-jobs 6 --cores 2`: every
+  static check, release/container policy check, race check, and full non-short
+  Go test run) and `security-freshness` (`nix run .#security-freshness`, online
+  advisory scan) run in parallel (at most 2 concurrent `ci-nightly` pods,
+  matching the `ci-nightly-lanes` `ResourceQuota`);
+- `e2e` (`GOMAXPROCS=8 nix run .#test-e2e`, Chromium) follows `checks`, because
+  the browser tests act against wall-clock deadlines and keeping it after
+  `checks` preserves the 2-pod `ci-nightly` ceiling;
+- `publish-cache` in `finally` publishes the Nix closures exported via
+  `CACHE_HANDOFF: "true"` to the shared Nix cache so daytime PRs stay warm.
+
+Only code on `main` reaches the shared Nix cache: `endlessfs-nightly.yaml`
+(`incoming` on `main`), `endlessfs-container.yaml` (push to `main`), and
+`endlessfs-release.yaml` (version tags) publish it. `endlessfs-ci.yaml` binds
+no `cache-handoff` workspace and has no `publish-cache` Task, because its
+pull-request and merge-queue runs build code that is not on `main` yet. The
+pipeline policy check requires this, and the xlab admission policy
+`tekton-nix-cache-publish-trusted-events` denies cache publishing from
+merge-queue branches.
 
 ## Authentication boundary
 
@@ -90,8 +121,8 @@ in post-build/pre-release transfer steps) with zero PVCs:
 `staging/` on `registry.xlab.now`). The App token in the per-run PaC Secret is
 used for cloning and, in `github-release`'s `release` step, for release creation
 and asset upload; the App needs `contents: write`. None of these publishing or
-staging credentials are bound in pull-request or merge-queue CI. `nix run
-.#pipeline-policy` enforces these boundaries.
+staging credentials are bound in pull-request, merge-queue, or nightly CI.
+`nix run .#pipeline-policy` enforces these boundaries.
 
 Applying `.github/rulesets/*.json` remains an
 explicit administrator action with a separate, short-lived Administration token

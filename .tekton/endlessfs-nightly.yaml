@@ -1,0 +1,201 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: endlessfs-nightly-
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[incoming]"
+    pipelinesascode.tekton.dev/on-target-branch: "[main]"
+    pipelinesascode.tekton.dev/max-keep-runs: "5"
+    pipelinesascode.tekton.dev/cancel-in-progress: "false"
+    pipelinesascode.tekton.dev/target-namespace: "tekton-buildkit"
+    ci/trigger: nightly
+  labels:
+    app.kubernetes.io/part-of: endlessfs-ci
+    tekton.dev/pipeline: endlessfs-nightly
+    ci/repo: "{{ repo_name }}"
+spec:
+  taskRunTemplate:
+    serviceAccountName: tekton-build-sa
+    podTemplate:
+      automountServiceAccountToken: false
+      priorityClassName: ci-nightly
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+  taskRunSpecs:
+    # Full non-short flake checks (including race and release checks); warms
+    # the shared Nix cache via Garage ci-handoff. No CPU limits per
+    # ci-velocity-policy §2.6.
+    - pipelineTaskName: checks
+      serviceAccountName: ci-handoff
+      podTemplate:
+        hostUsers: false
+      stepSpecs:
+        - name: run
+          # Peak over 14 days to 22 Nov 2026: RSS 6.7 GiB, working set 8.2 GiB.
+          computeResources:
+            requests:
+              cpu: "6"
+              memory: 8Gi
+            limits:
+              memory: 24Gi
+    # Browser tests act against wall-clock deadlines; GOMAXPROCS=8 is passed in
+    # SCRIPT rather than podTemplate.env because ci-handoff TaskRuns must not
+    # set podTemplate.env (tekton-taskruns-use-central-tasks).
+    - pipelineTaskName: e2e
+      serviceAccountName: ci-handoff
+      podTemplate:
+        hostUsers: false
+      stepSpecs:
+        - name: run
+          # Memory peak over 14 days to 22 Nov 2026: RSS 1.25 GiB, working
+          # set 1.6 GiB.
+          computeResources:
+            requests:
+              cpu: "4"
+              memory: 2Gi
+            limits:
+              memory: 16Gi
+    - pipelineTaskName: security-freshness
+      serviceAccountName: ci-handoff
+      podTemplate:
+        hostUsers: false
+      stepSpecs:
+        - name: run
+          # Peak over 14 days to 22 Nov 2026: RSS 3.4 GiB, working set 3.6 GiB.
+          computeResources:
+            requests:
+              cpu: "1"
+              memory: 4Gi
+            limits:
+              memory: 8Gi
+    - pipelineTaskName: publish-cache
+      serviceAccountName: nix-cache-publisher
+  # PaC installation tokens expire after one hour; stay below that boundary.
+  timeouts:
+    pipeline: 55m0s
+  params:
+    - name: repo_url
+      value: "{{ repo_url }}"
+    - name: revision
+      value: "{{ revision }}"
+  # Nightly suite triggered by deployments' staggered CronJob (23:30 AEST,
+  # APP-6723) via PaC incoming on main. checks and security-freshness run in
+  # parallel (at most 2 concurrent ci-nightly pods, matching the
+  # ci-nightly-lanes ResourceQuota), followed by e2e; publish-cache in finally
+  # warms the shared Nix cache from Garage ci-handoff with zero PVCs.
+  pipelineSpec:
+    params:
+      - name: repo_url
+        type: string
+      - name: revision
+        type: string
+    workspaces:
+      - name: basic-auth
+      - name: cache-handoff
+    tasks:
+      - name: checks
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: nix-v1
+            - name: namespace
+              value: tekton-buildkit
+        timeout: 30m
+        workspaces:
+          - name: basic-auth
+            workspace: basic-auth
+          - name: cache-handoff
+            workspace: cache-handoff
+        params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
+          - name: SCRIPT
+            value: nix flake check --print-build-logs --max-jobs 6 --cores 2
+          - name: CACHE_HANDOFF
+            value: "true"
+
+      - name: e2e
+        runAfter: [checks]
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: nix-v1
+            - name: namespace
+              value: tekton-buildkit
+        timeout: 30m
+        workspaces:
+          - name: basic-auth
+            workspace: basic-auth
+          - name: cache-handoff
+            workspace: cache-handoff
+        params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
+          - name: SCRIPT
+            value: GOMAXPROCS=8 nix run .#test-e2e
+          - name: CACHE_HANDOFF
+            value: "true"
+
+      - name: security-freshness
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: nix-v1
+            - name: namespace
+              value: tekton-buildkit
+        timeout: 20m
+        workspaces:
+          - name: basic-auth
+            workspace: basic-auth
+          - name: cache-handoff
+            workspace: cache-handoff
+        params:
+          - name: URL
+            value: $(params.repo_url)
+          - name: REVISION
+            value: $(params.revision)
+          - name: SCRIPT
+            value: nix run .#security-freshness
+          - name: CACHE_HANDOFF
+            value: "true"
+    finally:
+      - name: publish-cache
+        when:
+          - input: "{{ event_type }}"
+            operator: in
+            values:
+              - push
+              - incoming
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: nix-cache-publish-v1
+            - name: namespace
+              value: tekton-pipelines
+        workspaces:
+          - name: cache-handoff
+            workspace: cache-handoff
+  workspaces:
+    - name: basic-auth
+      secret:
+        secretName: "{{ git_auth_secret }}"
+    - name: cache-handoff
+      secret:
+        secretName: ci-handoff

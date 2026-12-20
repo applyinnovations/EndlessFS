@@ -24,70 +24,42 @@ spec:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   taskRunSpecs:
-    # Every check, including the plain and race Go test runs.
+    - pipelineTaskName: scope
+      podTemplate:
+        securityContext:
+          fsGroup: 65532
+          fsGroupChangePolicy: OnRootMismatch
+    # Fast PR checks only (format, lint, policies, build, offline security, and
+    # short Go tests); full non-short flake checks, browser e2e, and online
+    # security-freshness run in endlessfs-nightly.yaml. No CPU limits per
+    # ci-velocity-policy §2.6.
     - pipelineTaskName: checks
       podTemplate:
         hostUsers: false
       stepSpecs:
         - name: run
-          # Peak over 14 days to 22 Nov 2026: RSS 6.7 GiB, working set 8.2 GiB.
+          # Peak over 14 days to 22 Nov 2026 for full checks: RSS 6.7 GiB,
+          # working set 8.2 GiB.
           computeResources:
             requests:
-              cpu: "6"
+              cpu: "4"
               memory: 8Gi
             limits:
-              cpu: "12"
               memory: 24Gi
-    # Browser tests act against wall-clock deadlines; Go is capped at 8
-    # threads so it cannot take the CPU the headless Chromium instances need.
-    - pipelineTaskName: e2e
-      podTemplate:
-        hostUsers: false
-        env:
-          - name: GOMAXPROCS
-            value: "8"
-      stepSpecs:
-        - name: run
-          computeResources:
-            # The request is what reliably schedules on sirius beside other CI
-            # (90th percentile of requested CPU over a day: 17.8 of 32); the
-            # limit lets the browser tests burst when the node is free.
-            # Memory peak over 14 days to 22 Nov 2026: RSS 1.25 GiB, working
-            # set 1.6 GiB.
-            requests:
-              cpu: "4"
-              memory: 2Gi
-            limits:
-              cpu: "16"
-              memory: 16Gi
-    - pipelineTaskName: security-freshness
-      podTemplate:
-        hostUsers: false
-      stepSpecs:
-        - name: run
-          # Peak over 14 days to 22 Nov 2026: RSS 3.4 GiB, working set 3.6 GiB.
-          computeResources:
-            requests:
-              cpu: "1"
-              memory: 4Gi
-            limits:
-              cpu: "4"
-              memory: 8Gi
-  # Tasks wait for CPU under the cluster CI quota (deployments #203), and that
-  # wait counts against the pipeline timeout.
+  # Hard PR ceiling per ci-velocity-policy §1 (<= 5m warm, <= 30m cold).
   timeouts:
-    pipeline: 45m0s
+    pipeline: 30m0s
   params:
     - name: repo_url
       value: "{{ repo_url }}"
     - name: revision
       value: "{{ revision }}"
-  # checks and security-freshness run in parallel, then e2e; each nix-v1 pod
-  # clones in clone mode into its own executable emptyDir (no PVC, basic-auth
-  # mounted only in nix-v1's central clone step) and has its own Nix store
-  # filled from the shared cache. No nix-cache-export volume and no
-  # publish-cache: pull-request and merge-queue runs build code that is not on
-  # main yet.
+  # scope classifies docs-only (**/*.md, docs/**) diffs in a credential-free
+  # step (basic-auth isolated to the leading central git-clone StepAction) so
+  # required check tekton-xlab / endlessfs-ci- reports green without running
+  # nix-v1 on docs-only PRs, while failing safe (running checks) on mixed,
+  # code-renamed-into-docs, or uncertain diffs. checks runs in clone mode into
+  # its own executable emptyDir (zero PVCs, no cache-handoff/publish-cache).
   pipelineSpec:
     params:
       - name: repo_url
@@ -97,7 +69,104 @@ spec:
     workspaces:
       - name: basic-auth
     tasks:
+      - name: scope
+        params:
+          - name: repo_url
+            value: $(params.repo_url)
+          - name: revision
+            value: $(params.revision)
+        workspaces:
+          - name: basic-auth
+            workspace: basic-auth
+        taskSpec:
+          params:
+            - name: repo_url
+              type: string
+            - name: revision
+              type: string
+          workspaces:
+            - name: basic-auth
+              readOnly: true
+          results:
+            - name: RUN_CHECKS
+              description: Whether fast PR Nix checks must run ("true") or fast-skip on docs-only diffs ("false").
+          volumes:
+            - name: checkout
+              emptyDir:
+                sizeLimit: 512Mi
+          steps:
+            - name: clone
+              ref:
+                name: git-clone
+              timeout: 5m
+              computeResources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+              workspaces:
+                - name: basic-auth
+              params:
+                - name: outputVolume
+                  value: checkout
+                - name: url
+                  value: $(params.repo_url)
+                - name: revision
+                  value: $(params.revision)
+                - name: expectedCommitSha
+                  value: $(params.revision)
+                - name: depth
+                  value: "0"
+                - name: objectFilter
+                  value: blob:none
+                - name: additionalRefspecs
+                  value: +refs/heads/main:refs/remotes/origin/ci-base
+                - name: basicAuthBound
+                  value: $(workspaces.basic-auth.bound)
+                - name: basicAuthPath
+                  value: $(workspaces.basic-auth.path)
+            # No credentials from here on.
+            - name: classify
+              timeout: 2m
+              image: docker.io/alpine/git:2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c
+              securityContext:
+                privileged: false
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                runAsUser: 65532
+                runAsGroup: 65532
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              computeResources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: checkout
+                  mountPath: /workspace/checkout
+                  readOnly: true
+              env:
+                - name: RESULT_PATH
+                  value: $(results.RUN_CHECKS.path)
+              workingDir: /workspace/checkout
+              script: |
+                #!/bin/sh
+                set -eu
+                sh /workspace/checkout/tools/pr-scope/pr-scope.sh --base refs/remotes/origin/ci-base --result "${RESULT_PATH}"
+
       - name: checks
+        when:
+          - input: $(tasks.scope.results.RUN_CHECKS)
+            operator: in
+            values:
+              - "true"
         taskRef:
           resolver: cluster
           params:
@@ -107,7 +176,7 @@ spec:
               value: nix-v1
             - name: namespace
               value: tekton-buildkit
-        timeout: 30m
+        timeout: 25m
         workspaces:
           - name: basic-auth
             workspace: basic-auth
@@ -117,55 +186,7 @@ spec:
           - name: REVISION
             value: $(params.revision)
           - name: SCRIPT
-            value: nix flake check --print-build-logs --max-jobs 6 --cores 2
-
-      # The browser tests act against wall-clock deadlines; running them
-      # beside the checks' Go test runs starved Chromium of CPU, so they
-      # follow the checks, as the old coverage task did.
-      - name: e2e
-        runAfter: [checks]
-        taskRef:
-          resolver: cluster
-          params:
-            - name: kind
-              value: task
-            - name: name
-              value: nix-v1
-            - name: namespace
-              value: tekton-buildkit
-        timeout: 30m
-        workspaces:
-          - name: basic-auth
-            workspace: basic-auth
-        params:
-          - name: URL
-            value: $(params.repo_url)
-          - name: REVISION
-            value: $(params.revision)
-          - name: SCRIPT
-            value: nix run .#test-e2e
-
-      - name: security-freshness
-        taskRef:
-          resolver: cluster
-          params:
-            - name: kind
-              value: task
-            - name: name
-              value: nix-v1
-            - name: namespace
-              value: tekton-buildkit
-        timeout: 20m
-        workspaces:
-          - name: basic-auth
-            workspace: basic-auth
-        params:
-          - name: URL
-            value: $(params.repo_url)
-          - name: REVISION
-            value: $(params.revision)
-          - name: SCRIPT
-            value: nix run .#security-freshness
+            value: nix run .#pr-tests -- --max-jobs 6 --cores 2
   workspaces:
     - name: basic-auth
       secret:

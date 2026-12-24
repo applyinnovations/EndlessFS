@@ -10,6 +10,7 @@ metadata:
     pipelinesascode.tekton.dev/target-namespace: "tekton-buildkit"
     ci/trigger: release
   labels:
+    ci.xlab.now/log-buffer: memory
     app.kubernetes.io/part-of: endlessfs-ci
     tekton.dev/pipeline: endlessfs-release
     ci/repo: "{{ repo_name }}"
